@@ -1,9 +1,16 @@
 import { NextRequest, NextResponse } from "next/server";
 import { maskResumePII } from "@/lib/pii";
+import {
+  countReadableChars,
+  MAX_JD_CHARS,
+  MAX_RESUME_CHARS,
+  sanitizeText,
+  truncateText,
+} from "@/lib/sanitize";
 import type { EvaluationResult } from "@/lib/types";
 
 export const runtime = "nodejs";
-export const maxDuration = 10;
+export const maxDuration = 30;
 export const dynamic = "force-dynamic";
 
 interface EvaluateRequestBody {
@@ -361,6 +368,29 @@ async function discoverFlashModels(
   );
 }
 
+const BACKOFF_DELAYS_MS = [2000, 4000];
+const PER_ATTEMPT_TIMEOUT_MS = 8500;
+
+function redactKey(message: string, apiKey: string): string {
+  if (!apiKey) return message;
+  return message.split(apiKey).join("[REDACTED]");
+}
+
+function extractGeminiErrorDetail(errText: string, apiKey: string): string {
+  const safe = redactKey(errText, apiKey).trim();
+  if (!safe) return "";
+  try {
+    const parsed = JSON.parse(safe) as {
+      error?: { message?: string; status?: string };
+    };
+    const msg = parsed.error?.message?.trim() || "";
+    const status = parsed.error?.status?.trim() || "";
+    return [status, msg].filter(Boolean).join(": ").slice(0, 220);
+  } catch {
+    return safe.slice(0, 220);
+  }
+}
+
 function parseModelJson(rawText: string): Partial<GeminiStructuredOutput> {
   const cleaned = rawText
     .trim()
@@ -368,36 +398,42 @@ function parseModelJson(rawText: string): Partial<GeminiStructuredOutput> {
     .replace(/\s*```$/i, "")
     .trim();
 
+  // First try direct parse of the fence-stripped string.
   try {
-    return JSON.parse(cleaned) as Partial<GeminiStructuredOutput>;
-  } catch {
-    const start = cleaned.indexOf("{");
-    const end = cleaned.lastIndexOf("}");
-    if (start !== -1 && end > start) {
-      return JSON.parse(
-        cleaned.slice(start, end + 1)
-      ) as Partial<GeminiStructuredOutput>;
+    const parsed = JSON.parse(cleaned) as unknown;
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return parsed as Partial<GeminiStructuredOutput>;
     }
-    throw new Error("Could not parse structured JSON response.");
+  } catch {
+    // Fall through to outermost object regex extraction.
   }
+
+  // Regex-extract the outermost { ... } block in case stray prose appeared.
+  const match = cleaned.match(/\{[\s\S]*\}/);
+  if (match) {
+    const parsed = JSON.parse(match[0]) as unknown;
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return parsed as Partial<GeminiStructuredOutput>;
+    }
+  }
+
+  throw new Error("Could not parse structured JSON response.");
 }
 
-function sleepWithSignal(ms: number, signal: AbortSignal): Promise<void> {
-  return new Promise((resolve, reject) => {
-    if (signal.aborted) {
-      reject(Object.assign(new Error("Aborted"), { name: "AbortError" }));
-      return;
-    }
-    const timer = setTimeout(() => {
-      signal.removeEventListener("abort", onAbort);
-      resolve();
-    }, ms);
-    const onAbort = () => {
-      clearTimeout(timer);
-      reject(Object.assign(new Error("Aborted"), { name: "AbortError" }));
-    };
-    signal.addEventListener("abort", onAbort, { once: true });
-  });
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function fetchWithTimeout(
+  url: string,
+  init: RequestInit,
+  timeoutMs: number
+): Promise<Response> {
+  const attemptController = new AbortController();
+  const timer = setTimeout(() => attemptController.abort(), timeoutMs);
+  return fetch(url, { ...init, signal: attemptController.signal }).finally(() =>
+    clearTimeout(timer)
+  );
 }
 
 function getGeminiApiKey(): string | null {
@@ -423,41 +459,46 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  const rawResume = typeof body.resumeText === "string" ? body.resumeText.trim() : "";
-  const rawJd = typeof body.jobDescription === "string" ? body.jobDescription.trim() : "";
+  const rawResume = typeof body.resumeText === "string" ? body.resumeText : "";
+  const rawJd = typeof body.jobDescription === "string" ? body.jobDescription : "";
   const roleDomain =
     typeof body.roleDomain === "string" && body.roleDomain.trim()
-      ? body.roleDomain.trim()
+      ? sanitizeText(body.roleDomain).slice(0, 80) || "General"
       : "General";
   const candidateIndex =
     typeof body.candidateIndex === "number" ? body.candidateIndex : 1;
 
-  if (!rawResume || rawResume.length < 20) {
+  // Sanitize and cleanly cap both inputs to prevent control-char/token-overflow 400 errors.
+  const cleanResume = truncateText(sanitizeText(rawResume), MAX_RESUME_CHARS);
+  const cleanJd = truncateText(sanitizeText(rawJd), MAX_JD_CHARS);
+
+  if (countReadableChars(cleanResume) < 20) {
     return NextResponse.json(
-      { error: "Resume text is too short to evaluate." },
+      {
+        error:
+          "This resume has very little readable text. Please upload a text-based PDF, DOCX, or TXT file.",
+      },
       { status: 400 }
     );
   }
 
-  if (!rawJd || rawJd.length < 20) {
+  if (countReadableChars(cleanJd) < 20) {
     return NextResponse.json(
       { error: "Please provide a slightly longer job description." },
       { status: 400 }
     );
   }
 
-  const trimmedResume = rawResume.slice(0, 14000);
-  const trimmedJd = rawJd.slice(0, 6000);
   const candidateLabel = formatCandidateLabel(candidateIndex);
 
   // Strip obvious PII for blind screening before any scoring happens.
-  const { sanitizedText, flags: piiFlags } = maskResumePII(trimmedResume);
+  const { sanitizedText, flags: piiFlags } = maskResumePII(cleanResume);
 
   const apiKey = getGeminiApiKey();
   if (!apiKey) {
     const demoResult = evaluateInDemoMode(
       sanitizedText,
-      trimmedJd,
+      cleanJd,
       roleDomain,
       candidateLabel,
       piiFlags
@@ -475,19 +516,22 @@ Score each dimension independently from 0.0 to 1.0:
 2. Skills Reviewer (skillsScore): technical tools, frameworks, domain methods, and certifications required by the job description.
 3. Experience Reviewer (experienceScore): role relevance, project depth, ownership, and duration.
 
-Return strict JSON matching the schema:
-- matchedSkills: concrete skills/tools explicitly supported by both the JD and resume.
-- missingSkills: concrete skills/requirements from the JD missing or unclear in the resume.
-- positiveHighlights: 2 to 4 short, factual strengths (no fluff).
-- negativeHighlights: 1 to 3 short, constructive gaps or follow-up questions.
-- biasFlags: any remaining bias-prone cues visible in the text (e.g., graduation year age cues, gendered phrasing, prestige bias), or an empty array if clean.
+Return ONLY valid JSON with these exact keys (no markdown fences, no commentary):
+- educationScore: number between 0.0 and 1.0
+- skillsScore: number between 0.0 and 1.0
+- experienceScore: number between 0.0 and 1.0
+- matchedSkills: string[] of concrete skills/tools supported by both the JD and resume
+- missingSkills: string[] of concrete skills/requirements from the JD missing or unclear in the resume
+- positiveHighlights: string[] of 2 to 4 short, factual strengths
+- negativeHighlights: string[] of 1 to 3 short, constructive gaps or follow-up questions
+- biasFlags: string[] of any remaining bias-prone cues visible in the text, or [] if clean
 - summary: 2 calm, plain sentences summarizing fit.`;
 
   const userPrompt = `Role domain: ${roleDomain}
 
 Job description:
 """
-${trimmedJd}
+${cleanJd}
 """
 
 Anonymized resume (${candidateLabel}):
@@ -495,51 +539,57 @@ Anonymized resume (${candidateLabel}):
 ${sanitizedText}
 """`;
 
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 9000);
-
-  const generationConfig: Record<string, unknown> = {
-    temperature: 0.2,
-    responseMimeType: "application/json",
-    responseSchema: {
-      type: "OBJECT",
-      required: [
-        "educationScore",
-        "skillsScore",
-        "experienceScore",
-        "matchedSkills",
-        "missingSkills",
-        "positiveHighlights",
-        "negativeHighlights",
-        "biasFlags",
-        "summary",
-      ],
-      properties: {
-        educationScore: { type: "NUMBER" },
-        skillsScore: { type: "NUMBER" },
-        experienceScore: { type: "NUMBER" },
-        matchedSkills: { type: "ARRAY", items: { type: "STRING" } },
-        missingSkills: { type: "ARRAY", items: { type: "STRING" } },
-        positiveHighlights: { type: "ARRAY", items: { type: "STRING" } },
-        negativeHighlights: { type: "ARRAY", items: { type: "STRING" } },
-        biasFlags: { type: "ARRAY", items: { type: "STRING" } },
-        summary: { type: "STRING" },
-      },
+  const responseSchema = {
+    type: "OBJECT",
+    required: [
+      "educationScore",
+      "skillsScore",
+      "experienceScore",
+      "matchedSkills",
+      "missingSkills",
+      "positiveHighlights",
+      "negativeHighlights",
+      "biasFlags",
+      "summary",
+    ],
+    properties: {
+      educationScore: { type: "NUMBER" },
+      skillsScore: { type: "NUMBER" },
+      experienceScore: { type: "NUMBER" },
+      matchedSkills: { type: "ARRAY", items: { type: "STRING" } },
+      missingSkills: { type: "ARRAY", items: { type: "STRING" } },
+      positiveHighlights: { type: "ARRAY", items: { type: "STRING" } },
+      negativeHighlights: { type: "ARRAY", items: { type: "STRING" } },
+      biasFlags: { type: "ARRAY", items: { type: "STRING" } },
+      summary: { type: "STRING" },
     },
   };
 
-  const requestBody = JSON.stringify({
-    systemInstruction: {
-      parts: [{ text: systemPrompt }],
-    },
-    contents: [
-      {
-        role: "user",
-        parts: [{ text: userPrompt }],
+  const buildRequestBody = (includeSchema: boolean) =>
+    JSON.stringify({
+      systemInstruction: {
+        parts: [{ text: systemPrompt }],
       },
-    ],
-    generationConfig,
-  });
+      contents: [
+        {
+          role: "user",
+          parts: [{ text: userPrompt }],
+        },
+      ],
+      generationConfig: includeSchema
+        ? {
+            responseMimeType: "application/json",
+            temperature: 0.2,
+            responseSchema,
+          }
+        : {
+            responseMimeType: "application/json",
+            temperature: 0.2,
+          },
+    });
+
+  const bodyWithSchema = buildRequestBody(true);
+  const bodyJsonOnly = buildRequestBody(false);
 
   try {
     const cacheValid =
@@ -554,31 +604,66 @@ ${sanitizedText}
       ])
     );
 
-    const triedModels = new Set<string>();
+    const unavailableModels = new Set<string>();
     let listModelsAttempted = cacheValid;
-    let transientRetryUsed = false;
+    let useSchema = true;
+    let schemaFallbackUsed = false;
+    let retriesUsed = 0;
     let queue: string[] = [...initialQueue];
     let lastStatus = 502;
-    let lastErrText = "";
-    let lastParseError = false;
+    let lastDetail = "";
+    let lastFailureKind: "rate_limit" | "timeout" | "parse" | "model" | "api" =
+      "api";
     let winningModel = "";
     let parsed: Partial<GeminiStructuredOutput> | null = null;
+    let maxIterations = 8;
 
-    while (queue.length > 0 && triedModels.size < 6) {
+    while (queue.length > 0 && maxIterations > 0) {
+      maxIterations -= 1;
       const candidateModel = queue.shift() as string;
-      if (triedModels.has(candidateModel)) continue;
-      triedModels.add(candidateModel);
+      if (unavailableModels.has(candidateModel)) continue;
 
       const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
         candidateModel
       )}:generateContent?key=${encodeURIComponent(apiKey)}`;
 
-      const response = await fetch(endpoint, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        signal: controller.signal,
-        body: requestBody,
-      });
+      let response: Response;
+      try {
+        response = await fetchWithTimeout(
+          endpoint,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: useSchema ? bodyWithSchema : bodyJsonOnly,
+          },
+          PER_ATTEMPT_TIMEOUT_MS
+        );
+      } catch (fetchErr) {
+        const isTimeout =
+          fetchErr instanceof Error && fetchErr.name === "AbortError";
+        lastFailureKind = "timeout";
+        lastStatus = isTimeout ? 504 : 502;
+        lastDetail = isTimeout
+          ? `Request timed out after ${PER_ATTEMPT_TIMEOUT_MS}ms`
+          : redactKey(
+              fetchErr instanceof Error ? fetchErr.message : String(fetchErr),
+              apiKey
+            );
+        console.error(
+          `Gemini network error (${candidateModel}):`,
+          lastStatus,
+          lastDetail
+        );
+
+        if (retriesUsed < BACKOFF_DELAYS_MS.length) {
+          const delayMs = BACKOFF_DELAYS_MS[retriesUsed];
+          retriesUsed += 1;
+          await sleep(delayMs);
+          queue.unshift(candidateModel);
+          continue;
+        }
+        break;
+      }
 
       if (response.ok) {
         try {
@@ -587,24 +672,30 @@ ${sanitizedText}
               content?: {
                 parts?: Array<{ text?: string }>;
               };
+              finishReason?: string;
             }>;
           };
           const rawText = payload.candidates?.[0]?.content?.parts?.[0]?.text;
           if (!rawText) {
-            throw new Error("Empty model response text.");
+            const finishReason = payload.candidates?.[0]?.finishReason || "empty";
+            throw new Error(`Empty response text (finishReason: ${finishReason}).`);
           }
           parsed = parseModelJson(rawText);
           winningModel = candidateModel;
-          lastParseError = false;
           break;
         } catch (parseErr) {
-          console.error(`Gemini JSON parse error (${candidateModel}):`, parseErr);
-          lastParseError = true;
+          lastFailureKind = "parse";
           lastStatus = 502;
-          if (!transientRetryUsed) {
-            transientRetryUsed = true;
-            await sleepWithSignal(2000, controller.signal);
-            triedModels.delete(candidateModel);
+          lastDetail = redactKey(
+            parseErr instanceof Error ? parseErr.message : String(parseErr),
+            apiKey
+          );
+          console.error(`Gemini JSON parse error (${candidateModel}):`, lastDetail);
+
+          if (retriesUsed < BACKOFF_DELAYS_MS.length) {
+            const delayMs = BACKOFF_DELAYS_MS[retriesUsed];
+            retriesUsed += 1;
+            await sleep(delayMs);
             queue.unshift(candidateModel);
             continue;
           }
@@ -612,20 +703,19 @@ ${sanitizedText}
         }
       }
 
-      lastParseError = false;
       lastStatus = response.status;
-      lastErrText = await response.text().catch(() => "");
+      const errText = await response.text().catch(() => "");
+      lastDetail = extractGeminiErrorDetail(errText, apiKey);
       console.error(
-        `Gemini API error (${candidateModel}):`,
-        response.status,
-        lastErrText
+        `Gemini API error (${candidateModel}): HTTP ${response.status}`,
+        lastDetail
       );
 
       const isInvalidKey =
         response.status === 401 ||
         response.status === 403 ||
         (response.status === 400 &&
-          /API_KEY_INVALID|invalid api key/i.test(lastErrText));
+          /API_KEY_INVALID|invalid api key/i.test(lastDetail));
 
       if (isInvalidKey) {
         return NextResponse.json(
@@ -637,59 +727,104 @@ ${sanitizedText}
         );
       }
 
-      const isModelUnavailable =
-        response.status === 404 ||
-        /no longer available|not found|not supported for generateContent/i.test(
-          lastErrText
-        );
-
-      if (isModelUnavailable) {
-        if (!listModelsAttempted) {
-          listModelsAttempted = true;
-          const discovered: string[] = await discoverFlashModels(
-            apiKey,
-            controller.signal
-          ).catch((): string[] => []);
-          if (discovered.length > 0) {
-            cachedFlashModels = discovered;
-            cachedModelsAt = Date.now();
-            queue = [
-              ...discovered.filter((m) => !triedModels.has(m)),
-              ...queue.filter((m) => !triedModels.has(m) && !discovered.includes(m)),
-            ];
-          }
-        }
-        continue;
-      }
-
-      const isTransientError =
-        response.status === 429 ||
-        (response.status >= 500 && response.status < 600);
-
-      if (isTransientError && !transientRetryUsed) {
-        transientRetryUsed = true;
-        await sleepWithSignal(2000, controller.signal);
-        triedModels.delete(candidateModel);
+      // If a model rejects responseSchema, retry cleanly with strict JSON mode only.
+      if (
+        response.status === 400 &&
+        useSchema &&
+        !schemaFallbackUsed &&
+        /schema|responseSchema/i.test(lastDetail)
+      ) {
+        schemaFallbackUsed = true;
+        useSchema = false;
         queue.unshift(candidateModel);
         continue;
       }
 
-      // Stop retrying on non-transient errors.
+      const isModelNotFound =
+        response.status === 404 ||
+        /no longer available|not found|not supported for generateContent/i.test(
+          lastDetail
+        );
+
+      const isOverloaded503 = response.status === 503;
+
+      if (isModelNotFound || isOverloaded503) {
+        unavailableModels.add(candidateModel);
+        lastFailureKind = isOverloaded503 ? "api" : "model";
+
+        if (!listModelsAttempted) {
+          listModelsAttempted = true;
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(), 3500);
+          const discovered: string[] = await discoverFlashModels(
+            apiKey,
+            controller.signal
+          )
+            .catch((): string[] => [])
+            .finally(() => clearTimeout(timer));
+          if (discovered.length > 0) {
+            cachedFlashModels = discovered;
+            cachedModelsAt = Date.now();
+            queue = [
+              ...discovered.filter((m) => !unavailableModels.has(m)),
+              ...queue.filter(
+                (m) => !unavailableModels.has(m) && !discovered.includes(m)
+              ),
+            ];
+          }
+        }
+
+        // For 503 overload, wait with exponential backoff before trying fallback model.
+        if (isOverloaded503 && retriesUsed < BACKOFF_DELAYS_MS.length && queue.length > 0) {
+          const delayMs = BACKOFF_DELAYS_MS[retriesUsed];
+          retriesUsed += 1;
+          await sleep(delayMs);
+        }
+        continue;
+      }
+
+      const isRateOrTransient =
+        response.status === 429 || response.status === 500;
+
+      if (isRateOrTransient) {
+        lastFailureKind = response.status === 429 ? "rate_limit" : "api";
+        if (retriesUsed < BACKOFF_DELAYS_MS.length) {
+          const delayMs = BACKOFF_DELAYS_MS[retriesUsed];
+          retriesUsed += 1;
+          await sleep(delayMs);
+          queue.unshift(candidateModel);
+          continue;
+        }
+        break;
+      }
+
+      lastFailureKind = "api";
       break;
     }
 
     if (!parsed) {
+      let friendlyError =
+        "Review could not be completed right now. Click Retry to try this resume again.";
+      if (lastFailureKind === "rate_limit" || lastStatus === 429) {
+        friendlyError =
+          "Rate limit reached on the Gemini API. Wait a few seconds, then click Retry.";
+      } else if (lastFailureKind === "timeout" || lastStatus === 504) {
+        friendlyError =
+          "This resume took too long to review. Click Retry to try again.";
+      } else if (lastFailureKind === "parse") {
+        friendlyError =
+          "Received an unreadable response for this resume. Click Retry to try again.";
+      } else if (lastFailureKind === "model" || lastStatus === 404) {
+        friendlyError =
+          "No compatible Gemini Flash model is available for this API key.";
+      } else if (lastStatus === 503) {
+        friendlyError =
+          "Gemini is temporarily busy. Wait a moment, then click Retry.";
+      }
+
       return NextResponse.json(
-        {
-          error: lastParseError
-            ? "Received an invalid response format while reviewing this resume. Please try again."
-            : lastStatus === 429
-            ? "Rate limit reached on the Gemini API. Please wait a moment and try again."
-            : lastStatus === 404
-            ? "No compatible Gemini Flash model was available for this API key."
-            : "Could not complete the review with the Gemini API.",
-        },
-        { status: 502 }
+        { error: friendlyError },
+        { status: lastStatus === 504 ? 504 : 502 }
       );
     }
 
@@ -734,16 +869,17 @@ ${sanitizedText}
     return NextResponse.json(result);
   } catch (err) {
     const isAbort = err instanceof Error && err.name === "AbortError";
-    console.error("Evaluation error:", err);
+    console.error(
+      "Evaluation error:",
+      redactKey(err instanceof Error ? err.message : String(err), apiKey)
+    );
     return NextResponse.json(
       {
         error: isAbort
-          ? "This review took too long and timed out. Please try again."
-          : "Something went wrong while reviewing this resume.",
+          ? "This review took too long and timed out. Click Retry to try again."
+          : "Something went wrong while reviewing this resume. Click Retry to try again.",
       },
       { status: isAbort ? 504 : 500 }
     );
-  } finally {
-    clearTimeout(timeout);
   }
 }

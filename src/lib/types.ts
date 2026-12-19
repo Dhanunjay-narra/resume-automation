@@ -44,6 +44,7 @@ export interface QueuedResume {
   ext: "pdf" | "docx" | "txt";
   file?: File;
   preloadedText?: string;
+  error?: string;
 }
 
 export function getMatchTier(score: number): {

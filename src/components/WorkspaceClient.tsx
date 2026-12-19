@@ -7,6 +7,7 @@ import { CandidateDrawer } from "@/components/CandidateDrawer";
 import { CandidateList } from "@/components/CandidateList";
 import { ResumeDropzone } from "@/components/ResumeDropzone";
 import { extractResumeText } from "@/lib/fileParser";
+import { MAX_JD_CHARS, sanitizeText, truncateText } from "@/lib/sanitize";
 import {
   SAMPLE_JOB_DESCRIPTION,
   SAMPLE_RESUMES,
@@ -33,6 +34,7 @@ export function WorkspaceClient() {
     null
   );
   const [isEvaluating, setIsEvaluating] = useState(false);
+  const [retryingId, setRetryingId] = useState<string | null>(null);
   const [progress, setProgress] = useState({ current: 0, total: 0, label: "" });
   const [errors, setErrors] = useState<string[]>([]);
   const [liveMode, setLiveMode] = useState<boolean | null>(null);
@@ -131,9 +133,97 @@ export function WorkspaceClient() {
     setErrors([]);
   }, []);
 
+  const evaluateSingleItem = async (
+    item: QueuedResume,
+    trimmedJd: string,
+    candidateIndex: number
+  ): Promise<CandidateRecord> => {
+    const rawText = item.preloadedText
+      ? item.preloadedText
+      : item.file
+      ? await extractResumeText(item.file)
+      : "";
+
+    if (!rawText.trim()) {
+      throw new Error(
+        `No readable text found in "${item.name}". Please upload a text-based PDF, DOCX, or TXT file.`
+      );
+    }
+
+    const response = await fetch("/api/evaluate", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        resumeText: rawText,
+        jobDescription: trimmedJd,
+        roleDomain,
+        candidateIndex,
+      }),
+    });
+
+    const data = (await response.json().catch(() => ({}))) as
+      | (EvaluationResult & { error?: string })
+      | { error?: string };
+
+    if (!response.ok || ("error" in data && !("finalScore" in data))) {
+      throw new Error(
+        ("error" in data && data.error) ||
+          "Review could not be completed right now. Click Retry to try again."
+      );
+    }
+
+    const evalResult = data as EvaluationResult;
+    if (evalResult.demoMode) {
+      setUsedDemoMode(true);
+    }
+
+    return {
+      ...evalResult,
+      id: `${Date.now()}-${candidateIndex}-${Math.random().toString(36).slice(2, 7)}`,
+      fileName: item.name,
+      roleDomain,
+      status: "none",
+      evaluatedAt: new Date().toISOString(),
+    };
+  };
+
+  const handleRetryFile = async (id: string) => {
+    const item = queuedFiles.find((f) => f.id === id);
+    if (!item || isEvaluating || retryingId) return;
+
+    const cleanJd = truncateText(sanitizeText(jobDescription), MAX_JD_CHARS);
+    if (cleanJd.length < 20) {
+      setErrors(["Please paste a job description before retrying."]);
+      return;
+    }
+
+    setErrors([]);
+    setRetryingId(id);
+
+    try {
+      const newRecord = await evaluateSingleItem(
+        item,
+        cleanJd,
+        candidates.length + 1
+      );
+      setCandidates((prev) => [...prev, newRecord]);
+      setQueuedFiles((prev) => prev.filter((f) => f.id !== id));
+    } catch (err) {
+      const message =
+        err instanceof Error
+          ? err.message
+          : "Something went wrong while reviewing this file. Click Retry to try again.";
+      setQueuedFiles((prev) =>
+        prev.map((f) => (f.id === id ? { ...f, error: message } : f))
+      );
+    } finally {
+      setRetryingId(null);
+    }
+  };
+
   const handleReview = async () => {
-    const trimmedJd = jobDescription.trim();
-    if (trimmedJd.length < 20) {
+    const cleanJd = truncateText(sanitizeText(jobDescription), MAX_JD_CHARS);
+    if (cleanJd.length < 20) {
       setErrors(["Please paste a job description before starting the review."]);
       return;
     }
@@ -146,18 +236,18 @@ export function WorkspaceClient() {
     setIsEvaluating(true);
     cancelRef.current = false;
 
-    const total = queuedFiles.length;
-    const collectedErrors: string[] = [];
+    const snapshot = queuedFiles.map((f) => ({ ...f, error: undefined }));
+    const total = snapshot.length;
     const remainingFiles: QueuedResume[] = [];
     let nextIndex = candidates.length + 1;
 
     for (let i = 0; i < total; i++) {
       if (cancelRef.current) {
-        remainingFiles.push(...queuedFiles.slice(i));
+        remainingFiles.push(...snapshot.slice(i));
         break;
       }
 
-      const item = queuedFiles[i];
+      const item = snapshot[i];
       setProgress({
         current: i + 1,
         total,
@@ -165,61 +255,15 @@ export function WorkspaceClient() {
       });
 
       try {
-        const text = item.preloadedText
-          ? item.preloadedText
-          : item.file
-          ? await extractResumeText(item.file)
-          : "";
-
-        if (!text.trim()) {
-          throw new Error(`No readable text found in "${item.name}".`);
-        }
-
-        const response = await fetch("/api/evaluate", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            resumeText: text,
-            jobDescription: trimmedJd,
-            roleDomain,
-            candidateIndex: nextIndex,
-          }),
-        });
-
-        const data = (await response.json()) as
-          | (EvaluationResult & { error?: string })
-          | { error: string };
-
-        if (!response.ok || ("error" in data && !("finalScore" in data))) {
-          throw new Error(
-            ("error" in data && data.error) ||
-              `Could not review "${item.name}".`
-          );
-        }
-
-        const evalResult = data as EvaluationResult;
-        if (evalResult.demoMode) {
-          setUsedDemoMode(true);
-        }
-
-        const newRecord: CandidateRecord = {
-          ...evalResult,
-          id: `${Date.now()}-${nextIndex}-${Math.random().toString(36).slice(2, 7)}`,
-          fileName: item.name,
-          roleDomain,
-          status: "none",
-          evaluatedAt: new Date().toISOString(),
-        };
-
+        const newRecord = await evaluateSingleItem(item, cleanJd, nextIndex);
         nextIndex += 1;
         setCandidates((prev) => [...prev, newRecord]);
       } catch (err) {
         const message =
           err instanceof Error
             ? err.message
-            : `Something went wrong reading "${item.name}".`;
-        collectedErrors.push(message);
-        remainingFiles.push(item);
+            : "Something went wrong reading this file. Click Retry to try again.";
+        remainingFiles.push({ ...item, error: message });
       }
 
       // Pause 2s between sequential resume calls to stay comfortably within free-tier rate limits.
@@ -241,7 +285,6 @@ export function WorkspaceClient() {
     }
 
     setQueuedFiles(remainingFiles);
-    setErrors(collectedErrors);
     setIsEvaluating(false);
     setProgress({ current: 0, total: 0, label: "" });
   };
@@ -336,6 +379,7 @@ export function WorkspaceClient() {
           <div className="p-5 sm:p-6 space-y-4">
             <ResumeDropzone
               files={queuedFiles}
+              retryingId={retryingId}
               onAddFiles={(incoming) => {
                 setErrors([]);
                 setQueuedFiles((prev) => [...prev, ...incoming]);
@@ -343,8 +387,9 @@ export function WorkspaceClient() {
               onRemoveFile={(id) =>
                 setQueuedFiles((prev) => prev.filter((item) => item.id !== id))
               }
+              onRetryFile={handleRetryFile}
               onRejectedFiles={(msg) => setErrors([msg])}
-              disabled={isEvaluating}
+              disabled={isEvaluating || Boolean(retryingId)}
             />
 
             {/* Inline error feedback */}
@@ -408,7 +453,9 @@ export function WorkspaceClient() {
                     type="button"
                     onClick={handleReview}
                     disabled={
-                      queuedFiles.length === 0 || jobDescription.trim().length < 20
+                      Boolean(retryingId) ||
+                      queuedFiles.length === 0 ||
+                      jobDescription.trim().length < 20
                     }
                     className="rounded-xl bg-ink px-4 py-2 text-sm font-medium text-surface hover:bg-[#333333] disabled:cursor-not-allowed disabled:bg-hairline disabled:text-quiet-ink transition-colors"
                   >
