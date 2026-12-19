@@ -222,13 +222,13 @@ export function WorkspaceClient() {
         remainingFiles.push(item);
       }
 
-      // Pause 1.5s between sequential resume calls to stay under free-tier rate limits.
+      // Pause 2s between sequential resume calls to stay comfortably within free-tier rate limits.
       if (i < total - 1 && !cancelRef.current) {
         await new Promise<void>((resolve) => {
           const timer = setTimeout(() => {
             clearInterval(check);
             resolve();
-          }, 1500);
+          }, 2000);
           const check = setInterval(() => {
             if (cancelRef.current) {
               clearTimeout(timer);

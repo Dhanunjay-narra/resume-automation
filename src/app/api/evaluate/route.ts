@@ -382,6 +382,24 @@ function parseModelJson(rawText: string): Partial<GeminiStructuredOutput> {
   }
 }
 
+function sleepWithSignal(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) {
+      reject(Object.assign(new Error("Aborted"), { name: "AbortError" }));
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(Object.assign(new Error("Aborted"), { name: "AbortError" }));
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
 function getGeminiApiKey(): string | null {
   const key = process.env.GEMINI_API_KEY?.trim();
   if (!key || key === "your_key_here") {
@@ -538,11 +556,13 @@ ${sanitizedText}
 
     const triedModels = new Set<string>();
     let listModelsAttempted = cacheValid;
+    let transientRetryUsed = false;
     let queue: string[] = [...initialQueue];
     let lastStatus = 502;
     let lastErrText = "";
-    let winningResponse: Response | null = null;
+    let lastParseError = false;
     let winningModel = "";
+    let parsed: Partial<GeminiStructuredOutput> | null = null;
 
     while (queue.length > 0 && triedModels.size < 6) {
       const candidateModel = queue.shift() as string;
@@ -561,11 +581,38 @@ ${sanitizedText}
       });
 
       if (response.ok) {
-        winningResponse = response;
-        winningModel = candidateModel;
-        break;
+        try {
+          const payload = (await response.json()) as {
+            candidates?: Array<{
+              content?: {
+                parts?: Array<{ text?: string }>;
+              };
+            }>;
+          };
+          const rawText = payload.candidates?.[0]?.content?.parts?.[0]?.text;
+          if (!rawText) {
+            throw new Error("Empty model response text.");
+          }
+          parsed = parseModelJson(rawText);
+          winningModel = candidateModel;
+          lastParseError = false;
+          break;
+        } catch (parseErr) {
+          console.error(`Gemini JSON parse error (${candidateModel}):`, parseErr);
+          lastParseError = true;
+          lastStatus = 502;
+          if (!transientRetryUsed) {
+            transientRetryUsed = true;
+            await sleepWithSignal(2000, controller.signal);
+            triedModels.delete(candidateModel);
+            queue.unshift(candidateModel);
+            continue;
+          }
+          break;
+        }
       }
 
+      lastParseError = false;
       lastStatus = response.status;
       lastErrText = await response.text().catch(() => "");
       console.error(
@@ -615,19 +662,32 @@ ${sanitizedText}
         continue;
       }
 
-      // Stop retrying on rate limits or non-model errors.
+      const isTransientError =
+        response.status === 429 ||
+        (response.status >= 500 && response.status < 600);
+
+      if (isTransientError && !transientRetryUsed) {
+        transientRetryUsed = true;
+        await sleepWithSignal(2000, controller.signal);
+        triedModels.delete(candidateModel);
+        queue.unshift(candidateModel);
+        continue;
+      }
+
+      // Stop retrying on non-transient errors.
       break;
     }
 
-    if (!winningResponse) {
+    if (!parsed) {
       return NextResponse.json(
         {
-          error:
-            lastStatus === 429
-              ? "Rate limit reached on the Gemini API. Please wait a moment and try again."
-              : lastStatus === 404
-              ? "No compatible Gemini Flash model was available for this API key."
-              : "Could not complete the review with the Gemini API.",
+          error: lastParseError
+            ? "Received an invalid response format while reviewing this resume. Please try again."
+            : lastStatus === 429
+            ? "Rate limit reached on the Gemini API. Please wait a moment and try again."
+            : lastStatus === 404
+            ? "No compatible Gemini Flash model was available for this API key."
+            : "Could not complete the review with the Gemini API.",
         },
         { status: 502 }
       );
@@ -641,24 +701,6 @@ ${sanitizedText}
       ];
       cachedModelsAt = Date.now();
     }
-
-    const payload = (await winningResponse.json()) as {
-      candidates?: Array<{
-        content?: {
-          parts?: Array<{ text?: string }>;
-        };
-      }>;
-    };
-
-    const rawText = payload.candidates?.[0]?.content?.parts?.[0]?.text;
-    if (!rawText) {
-      return NextResponse.json(
-        { error: "Received an empty response while reviewing this resume." },
-        { status: 502 }
-      );
-    }
-
-    const parsed = parseModelJson(rawText);
 
     const educationScore = clampScore(parsed.educationScore);
     const skillsScore = clampScore(parsed.skillsScore);
