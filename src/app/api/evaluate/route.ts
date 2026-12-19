@@ -279,6 +279,109 @@ function evaluateInDemoMode(
   };
 }
 
+interface GeminiListModelsResponse {
+  models?: Array<{
+    name?: string;
+    supportedGenerationMethods?: string[];
+  }>;
+}
+
+const FALLBACK_FLASH_MODELS = [
+  "gemini-3.5-flash-lite",
+  "gemini-3.6-flash",
+  "gemini-3.8-flash",
+  "gemini-3-flash",
+  "gemini-2.5-flash-lite",
+  "gemini-2.0-flash",
+];
+
+const EXCLUDED_MODEL_KEYWORDS = [
+  "tts",
+  "image",
+  "audio",
+  "embedding",
+  "live",
+  "native",
+  "robotics",
+  "computer-use",
+  "vision",
+];
+
+const MODEL_CACHE_TTL_MS = 15 * 60 * 1000;
+let cachedFlashModels: string[] = [];
+let cachedModelsAt = 0;
+
+function scoreFlashModel(modelId: string): number {
+  const lower = modelId.toLowerCase();
+  const versionMatch = lower.match(/^gemini-(\d+(?:\.\d+)?)/);
+  const version = versionMatch ? parseFloat(versionMatch[1]) : 0;
+  let score = version * 100;
+
+  // Prefer stable models over preview/experimental builds of the same version.
+  if (!/(preview|exp)/i.test(lower)) score += 20;
+  // Slight preference for flash-lite for fast, reliable Vercel 10s responses.
+  if (lower.includes("flash-lite")) score += 8;
+  // Avoid explicitly selecting deprecated 2.5-flash if newer options exist.
+  if (lower === "gemini-2.5-flash") score -= 150;
+
+  return score;
+}
+
+async function discoverFlashModels(
+  apiKey: string,
+  signal: AbortSignal
+): Promise<string[]> {
+  const listUrl = `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(
+    apiKey
+  )}`;
+  const res = await fetch(listUrl, { method: "GET", signal });
+  if (!res.ok) {
+    return [];
+  }
+
+  const data = (await res.json()) as GeminiListModelsResponse;
+  const models = data.models ?? [];
+
+  const candidates = models
+    .filter((m) => {
+      const methods = m.supportedGenerationMethods ?? [];
+      if (!methods.includes("generateContent")) return false;
+      const rawName = (m.name ?? "").replace(/^models\//, "");
+      if (!/^gemini-.*flash/i.test(rawName)) return false;
+      if (EXCLUDED_MODEL_KEYWORDS.some((kw) => rawName.toLowerCase().includes(kw))) {
+        return false;
+      }
+      return true;
+    })
+    .map((m) => (m.name ?? "").replace(/^models\//, ""))
+    .filter(Boolean);
+
+  return Array.from(new Set(candidates)).sort(
+    (a, b) => scoreFlashModel(b) - scoreFlashModel(a)
+  );
+}
+
+function parseModelJson(rawText: string): Partial<GeminiStructuredOutput> {
+  const cleaned = rawText
+    .trim()
+    .replace(/^```(?:json)?\s*/i, "")
+    .replace(/\s*```$/i, "")
+    .trim();
+
+  try {
+    return JSON.parse(cleaned) as Partial<GeminiStructuredOutput>;
+  } catch {
+    const start = cleaned.indexOf("{");
+    const end = cleaned.lastIndexOf("}");
+    if (start !== -1 && end > start) {
+      return JSON.parse(
+        cleaned.slice(start, end + 1)
+      ) as Partial<GeminiStructuredOutput>;
+    }
+    throw new Error("Could not parse structured JSON response.");
+  }
+}
+
 function getGeminiApiKey(): string | null {
   const key = process.env.GEMINI_API_KEY?.trim();
   if (!key || key === "your_key_here") {
@@ -344,10 +447,7 @@ export async function POST(req: NextRequest) {
     return NextResponse.json(demoResult);
   }
 
-  const model = process.env.GEMINI_MODEL?.trim() || "gemini-2.5-flash";
-  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
-    model
-  )}:generateContent?key=${encodeURIComponent(apiKey)}`;
+  const envModel = process.env.GEMINI_MODEL?.trim().replace(/^models\//, "");
 
   const systemPrompt = `You are a fair, objective blind-screening panel of 3 specialized reviewers evaluating one anonymized resume against a job description.
 Stay calm, concise, plain-spoken, and completely free of hype or buzzwords. Never infer gender, race, age, nationality, or identity.
@@ -378,7 +478,7 @@ ${sanitizedText}
 """`;
 
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 8500);
+  const timeout = setTimeout(() => controller.abort(), 9000);
 
   const generationConfig: Record<string, unknown> = {
     temperature: 0.2,
@@ -410,50 +510,139 @@ ${sanitizedText}
     },
   };
 
-  // Disable thinking tokens on Gemini 2.5 Flash so responses stay fast under Vercel's 10s limit.
-  if (/^gemini-2\.5-flash/i.test(model)) {
-    generationConfig.thinkingConfig = { thinkingBudget: 0 };
-  }
+  const requestBody = JSON.stringify({
+    systemInstruction: {
+      parts: [{ text: systemPrompt }],
+    },
+    contents: [
+      {
+        role: "user",
+        parts: [{ text: userPrompt }],
+      },
+    ],
+    generationConfig,
+  });
 
   try {
-    const response = await fetch(endpoint, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      signal: controller.signal,
-      body: JSON.stringify({
-        systemInstruction: {
-          parts: [{ text: systemPrompt }],
-        },
-        contents: [
-          {
-            role: "user",
-            parts: [{ text: userPrompt }],
-          },
-        ],
-        generationConfig,
-      }),
-    });
+    const cacheValid =
+      cachedFlashModels.length > 0 &&
+      Date.now() - cachedModelsAt < MODEL_CACHE_TTL_MS;
 
-    if (!response.ok) {
-      const errText = await response.text().catch(() => "");
-      console.error("Gemini API error:", response.status, errText);
+    const initialQueue = Array.from(
+      new Set([
+        ...(envModel ? [envModel] : []),
+        ...(cacheValid ? cachedFlashModels : []),
+        ...FALLBACK_FLASH_MODELS,
+      ])
+    );
+
+    const triedModels = new Set<string>();
+    let listModelsAttempted = cacheValid;
+    let queue: string[] = [...initialQueue];
+    let lastStatus = 502;
+    let lastErrText = "";
+    let winningResponse: Response | null = null;
+    let winningModel = "";
+
+    while (queue.length > 0 && triedModels.size < 6) {
+      const candidateModel = queue.shift() as string;
+      if (triedModels.has(candidateModel)) continue;
+      triedModels.add(candidateModel);
+
+      const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+        candidateModel
+      )}:generateContent?key=${encodeURIComponent(apiKey)}`;
+
+      const response = await fetch(endpoint, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        signal: controller.signal,
+        body: requestBody,
+      });
+
+      if (response.ok) {
+        winningResponse = response;
+        winningModel = candidateModel;
+        break;
+      }
+
+      lastStatus = response.status;
+      lastErrText = await response.text().catch(() => "");
+      console.error(
+        `Gemini API error (${candidateModel}):`,
+        response.status,
+        lastErrText
+      );
+
       const isInvalidKey =
         response.status === 401 ||
         response.status === 403 ||
-        (response.status === 400 && /API_KEY_INVALID|invalid api key/i.test(errText));
+        (response.status === 400 &&
+          /API_KEY_INVALID|invalid api key/i.test(lastErrText));
+
+      if (isInvalidKey) {
+        return NextResponse.json(
+          {
+            error:
+              "Your GEMINI_API_KEY was rejected. Please verify it in your environment settings.",
+          },
+          { status: 502 }
+        );
+      }
+
+      const isModelUnavailable =
+        response.status === 404 ||
+        /no longer available|not found|not supported for generateContent/i.test(
+          lastErrText
+        );
+
+      if (isModelUnavailable) {
+        if (!listModelsAttempted) {
+          listModelsAttempted = true;
+          const discovered: string[] = await discoverFlashModels(
+            apiKey,
+            controller.signal
+          ).catch((): string[] => []);
+          if (discovered.length > 0) {
+            cachedFlashModels = discovered;
+            cachedModelsAt = Date.now();
+            queue = [
+              ...discovered.filter((m) => !triedModels.has(m)),
+              ...queue.filter((m) => !triedModels.has(m) && !discovered.includes(m)),
+            ];
+          }
+        }
+        continue;
+      }
+
+      // Stop retrying on rate limits or non-model errors.
+      break;
+    }
+
+    if (!winningResponse) {
       return NextResponse.json(
         {
-          error: isInvalidKey
-            ? "Your GEMINI_API_KEY was rejected. Please verify it in your environment settings."
-            : response.status === 429
-            ? "Rate limit reached on the Gemini API. Please wait a moment and try again."
-            : "Could not complete the review with the Gemini API.",
+          error:
+            lastStatus === 429
+              ? "Rate limit reached on the Gemini API. Please wait a moment and try again."
+              : lastStatus === 404
+              ? "No compatible Gemini Flash model was available for this API key."
+              : "Could not complete the review with the Gemini API.",
         },
         { status: 502 }
       );
     }
 
-    const payload = (await response.json()) as {
+    // Keep the working model at the front of the warm-lambda cache.
+    if (winningModel) {
+      cachedFlashModels = [
+        winningModel,
+        ...cachedFlashModels.filter((m) => m !== winningModel),
+      ];
+      cachedModelsAt = Date.now();
+    }
+
+    const payload = (await winningResponse.json()) as {
       candidates?: Array<{
         content?: {
           parts?: Array<{ text?: string }>;
@@ -469,7 +658,7 @@ ${sanitizedText}
       );
     }
 
-    const parsed = JSON.parse(rawText) as Partial<GeminiStructuredOutput>;
+    const parsed = parseModelJson(rawText);
 
     const educationScore = clampScore(parsed.educationScore);
     const skillsScore = clampScore(parsed.skillsScore);

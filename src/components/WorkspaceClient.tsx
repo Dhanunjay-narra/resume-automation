@@ -221,6 +221,23 @@ export function WorkspaceClient() {
         collectedErrors.push(message);
         remainingFiles.push(item);
       }
+
+      // Pause 1.5s between sequential resume calls to stay under free-tier rate limits.
+      if (i < total - 1 && !cancelRef.current) {
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(() => {
+            clearInterval(check);
+            resolve();
+          }, 1500);
+          const check = setInterval(() => {
+            if (cancelRef.current) {
+              clearTimeout(timer);
+              clearInterval(check);
+              resolve();
+            }
+          }, 150);
+        });
+      }
     }
 
     setQueuedFiles(remainingFiles);
