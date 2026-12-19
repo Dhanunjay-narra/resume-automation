@@ -312,7 +312,7 @@ export function WorkspaceClient() {
                   value={roleDomain}
                   onChange={(e) => setRoleDomain(e.target.value)}
                   disabled={isEvaluating}
-                  className="rounded-lg border border-hairline bg-canvas px-2.5 py-1 text-xs text-ink focus:border-[#C7C4BC] focus:outline-none disabled:opacity-60"
+                  className="rounded-lg border border-hairline bg-canvas px-2.5 py-1 text-xs text-ink focus:border-[#CBB8A2] focus:outline-none disabled:opacity-60"
                 >
                   {ROLE_DOMAINS.map((option) => (
                     <option key={option.value} value={option.value}>
@@ -418,7 +418,7 @@ export function WorkspaceClient() {
                       queuedFiles.length === 0 ||
                       jobDescription.trim().length < 20
                     }
-                    className="rounded-xl bg-ink px-4 py-2 text-sm font-medium text-surface hover:bg-[#333333] disabled:cursor-not-allowed disabled:bg-hairline disabled:text-quiet-ink transition-colors"
+                    className="rounded-xl bg-accent px-4 py-2 text-sm font-medium text-surface hover:bg-accent-hover disabled:cursor-not-allowed disabled:bg-hairline disabled:text-quiet-ink transition-colors"
                   >
                     {queuedFiles.length > 1
                       ? `Review ${queuedFiles.length} resumes`

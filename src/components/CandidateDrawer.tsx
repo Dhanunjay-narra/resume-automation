@@ -14,7 +14,7 @@ interface CandidateDrawerProps {
 function ScoreBar({ label, score }: { label: string; score: number }) {
   const pct = Math.round(score * 100);
   const barColor =
-    pct >= 75 ? "bg-sage-bar" : pct >= 50 ? "bg-[#A98845]" : "bg-coral-bar";
+    pct >= 75 ? "bg-sage-bar" : pct >= 50 ? "bg-[#A88255]" : "bg-coral-bar";
 
   return (
     <div className="space-y-1.5">

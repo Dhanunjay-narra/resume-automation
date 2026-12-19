@@ -110,8 +110,8 @@ export function ResumeDropzone({
             ? "cursor-not-allowed opacity-60 border-hairline bg-canvas/50"
             : "cursor-pointer",
           isDragging
-            ? "border-sage-ink bg-sage/60"
-            : "border-hairline hover:border-[#CBC8C0] bg-canvas/60",
+            ? "border-accent bg-subtle/80"
+            : "border-hairline hover:border-[#CBB8A2] bg-canvas/60",
         ].join(" ")}
       >
         <input

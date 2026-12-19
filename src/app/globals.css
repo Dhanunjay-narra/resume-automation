@@ -4,21 +4,21 @@
 
 @layer base {
   html {
-    background-color: #faf9f6;
-    color: #1f1f1f;
+    background-color: #f5ede4;
+    color: #3b2b20;
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
   }
 
   body {
-    background-color: #faf9f6;
-    color: #1f1f1f;
+    background-color: #f5ede4;
+    color: #3b2b20;
     font-feature-settings: "cv02", "cv03", "cv04", "cv11";
   }
 
   ::selection {
-    background-color: #ebf3ee;
-    color: #1f1f1f;
+    background-color: #e6d6c3;
+    color: #3b2b20;
   }
 }
 
@@ -28,7 +28,7 @@ input[type="range"].calm-slider {
   appearance: none;
   height: 4px;
   border-radius: 9999px;
-  background: #e8e6e1;
+  background: #e2d5c5;
   outline: none;
 }
 
@@ -38,10 +38,10 @@ input[type="range"].calm-slider::-webkit-slider-thumb {
   width: 14px;
   height: 14px;
   border-radius: 9999px;
-  background: #1f1f1f;
+  background: #6b4f3a;
   cursor: pointer;
-  border: 2px solid #ffffff;
-  box-shadow: 0 0 0 1px #d5d2ca;
+  border: 2px solid #fcf8f3;
+  box-shadow: 0 0 0 1px #cbb8a2;
   transition: transform 0.15s ease;
 }
 
@@ -53,8 +53,8 @@ input[type="range"].calm-slider::-moz-range-thumb {
   width: 14px;
   height: 14px;
   border-radius: 9999px;
-  background: #1f1f1f;
+  background: #6b4f3a;
   cursor: pointer;
-  border: 2px solid #ffffff;
-  box-shadow: 0 0 0 1px #d5d2ca;
+  border: 2px solid #fcf8f3;
+  box-shadow: 0 0 0 1px #cbb8a2;
 }
