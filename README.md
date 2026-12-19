@@ -1,4 +1,4 @@
-# Resume Review
+# Resume Automation
 
 A calm, minimal web workspace for blind resume screening and candidate ranking built with **Next.js (App Router)**, **Tailwind CSS**, **Framer Motion**, and a **Vercel Serverless API route**.
 

@@ -267,7 +267,7 @@ export function WorkspaceClient() {
         <header className="flex flex-wrap items-baseline justify-between gap-3">
           <div className="space-y-1">
             <h1 className="text-2xl font-semibold tracking-tight text-ink">
-              Resume Review
+              Resume Automation
             </h1>
             <p className="text-sm text-muted">
               Calm, blind screening against your job description.

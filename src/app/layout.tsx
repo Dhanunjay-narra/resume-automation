@@ -9,7 +9,7 @@ const inter = Inter({
 });
 
 export const metadata: Metadata = {
-  title: "Resume Review — Calm, Blind Screening",
+  title: "Resume Automation — Calm, Blind Screening",
   description:
     "A minimal workspace for fair, blind resume screening and candidate ranking against any job description.",
 };
