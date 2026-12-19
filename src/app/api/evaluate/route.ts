@@ -4,6 +4,7 @@ import type { EvaluationResult } from "@/lib/types";
 
 export const runtime = "nodejs";
 export const maxDuration = 10;
+export const dynamic = "force-dynamic";
 
 interface EvaluateRequestBody {
   resumeText?: unknown;
@@ -379,6 +380,41 @@ ${sanitizedText}
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 8500);
 
+  const generationConfig: Record<string, unknown> = {
+    temperature: 0.2,
+    responseMimeType: "application/json",
+    responseSchema: {
+      type: "OBJECT",
+      required: [
+        "educationScore",
+        "skillsScore",
+        "experienceScore",
+        "matchedSkills",
+        "missingSkills",
+        "positiveHighlights",
+        "negativeHighlights",
+        "biasFlags",
+        "summary",
+      ],
+      properties: {
+        educationScore: { type: "NUMBER" },
+        skillsScore: { type: "NUMBER" },
+        experienceScore: { type: "NUMBER" },
+        matchedSkills: { type: "ARRAY", items: { type: "STRING" } },
+        missingSkills: { type: "ARRAY", items: { type: "STRING" } },
+        positiveHighlights: { type: "ARRAY", items: { type: "STRING" } },
+        negativeHighlights: { type: "ARRAY", items: { type: "STRING" } },
+        biasFlags: { type: "ARRAY", items: { type: "STRING" } },
+        summary: { type: "STRING" },
+      },
+    },
+  };
+
+  // Disable thinking tokens on Gemini 2.5 Flash so responses stay fast under Vercel's 10s limit.
+  if (/^gemini-2\.5-flash/i.test(model)) {
+    generationConfig.thinkingConfig = { thinkingBudget: 0 };
+  }
+
   try {
     const response = await fetch(endpoint, {
       method: "POST",
@@ -394,49 +430,24 @@ ${sanitizedText}
             parts: [{ text: userPrompt }],
           },
         ],
-        generationConfig: {
-          temperature: 0.2,
-          responseMimeType: "application/json",
-          responseSchema: {
-            type: "OBJECT",
-            required: [
-              "educationScore",
-              "skillsScore",
-              "experienceScore",
-              "matchedSkills",
-              "missingSkills",
-              "positiveHighlights",
-              "negativeHighlights",
-              "biasFlags",
-              "summary",
-            ],
-            properties: {
-              educationScore: { type: "NUMBER" },
-              skillsScore: { type: "NUMBER" },
-              experienceScore: { type: "NUMBER" },
-              matchedSkills: { type: "ARRAY", items: { type: "STRING" } },
-              missingSkills: { type: "ARRAY", items: { type: "STRING" } },
-              positiveHighlights: { type: "ARRAY", items: { type: "STRING" } },
-              negativeHighlights: { type: "ARRAY", items: { type: "STRING" } },
-              biasFlags: { type: "ARRAY", items: { type: "STRING" } },
-              summary: { type: "STRING" },
-            },
-          },
-        },
+        generationConfig,
       }),
     });
 
     if (!response.ok) {
       const errText = await response.text().catch(() => "");
       console.error("Gemini API error:", response.status, errText);
+      const isInvalidKey =
+        response.status === 401 ||
+        response.status === 403 ||
+        (response.status === 400 && /API_KEY_INVALID|invalid api key/i.test(errText));
       return NextResponse.json(
         {
-          error:
-            response.status === 401 || response.status === 403
-              ? "Your GEMINI_API_KEY was rejected. Please verify it in your environment settings."
-              : response.status === 429
-              ? "Rate limit reached on the Gemini API. Please wait a moment and try again."
-              : "Could not complete the review with the Gemini API.",
+          error: isInvalidKey
+            ? "Your GEMINI_API_KEY was rejected. Please verify it in your environment settings."
+            : response.status === 429
+            ? "Rate limit reached on the Gemini API. Please wait a moment and try again."
+            : "Could not complete the review with the Gemini API.",
         },
         { status: 502 }
       );

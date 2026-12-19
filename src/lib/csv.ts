@@ -1,7 +1,9 @@
 import type { CandidateRecord } from "@/lib/types";
 
 function escapeCsvCell(value: string | number): string {
-  const str = String(value ?? "");
+  const raw = String(value ?? "");
+  // Guard against spreadsheet formula injection when opened in Excel/Sheets.
+  const str = /^[=+\-@\t\r]/.test(raw) ? `'${raw}` : raw;
   if (/[",\n\r]/.test(str)) {
     return `"${str.replace(/"/g, '""')}"`;
   }

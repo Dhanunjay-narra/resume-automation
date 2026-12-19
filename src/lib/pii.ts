@@ -99,10 +99,17 @@ export function maskResumePII(rawText: string): MaskResult {
     flagSet.add("Contact details masked (email)");
   }
 
-  // 3. Phone numbers (international and local formats)
+  // 3. Phone numbers (labeled numbers, international, and local formats)
+  const labeledPhoneRegex =
+    /\b((?:tel|phone|mob|mobile|call|cell|ph)\.?\s*[:\-]?\s*)(\+?\d[\d\s().-]{7,15}\d)\b/gi;
+  let maskedPhone = false;
+  if (labeledPhoneRegex.test(text)) {
+    text = text.replace(labeledPhoneRegex, "$1[phone removed]");
+    maskedPhone = true;
+  }
+
   const phoneRegex =
     /(?:\+?\d{1,3}[\s.-]?)?(?:\(\d{2,4}\)[\s.-]?|\d{2,4}[\s.-])\d{3,4}[\s.-]?\d{3,4}\b/g;
-  let maskedPhone = false;
   text = text.replace(phoneRegex, (match) => {
     const digits = match.replace(/\D/g, "");
     // Avoid masking short date ranges like "2020 - 2024"

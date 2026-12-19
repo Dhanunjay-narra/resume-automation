@@ -190,7 +190,7 @@ export function WorkspaceClient() {
           | (EvaluationResult & { error?: string })
           | { error: string };
 
-        if (!response.ok || "error" in data && !("finalScore" in data)) {
+        if (!response.ok || ("error" in data && !("finalScore" in data))) {
           throw new Error(
             ("error" in data && data.error) ||
               `Could not review "${item.name}".`
@@ -232,7 +232,12 @@ export function WorkspaceClient() {
   const selectedCandidate =
     candidates.find((c) => c.id === selectedCandidateId) ?? null;
 
-  const showDemoBanner = liveMode === false || usedDemoMode;
+  const demoBannerLabel =
+    liveMode === false
+      ? "Demo mode — add GEMINI_API_KEY for live review"
+      : usedDemoMode
+      ? "Live key ready — clear earlier demo results to re-run"
+      : null;
 
   return (
     <div className="min-h-screen bg-canvas text-ink">
@@ -248,9 +253,9 @@ export function WorkspaceClient() {
             </p>
           </div>
 
-          {showDemoBanner && (
+          {demoBannerLabel && (
             <span className="inline-flex items-center rounded-full border border-amber-border bg-amber-soft px-2.5 py-1 text-[11px] font-medium text-amber-ink">
-              Demo mode — add GEMINI_API_KEY for live review
+              {demoBannerLabel}
             </span>
           )}
         </header>

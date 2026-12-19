@@ -22,9 +22,14 @@ function readTxtFile(file: File): Promise<string> {
 }
 
 async function readDocxFile(file: File): Promise<string> {
-  const mammoth = await import("mammoth/mammoth.browser.js");
+  const mammothModule = await import("mammoth/mammoth.browser.js");
+  const extractRawText =
+    mammothModule.extractRawText ?? mammothModule.default?.extractRawText;
+  if (typeof extractRawText !== "function") {
+    throw new Error("DOCX parser failed to load in this browser.");
+  }
   const arrayBuffer = await file.arrayBuffer();
-  const result = await mammoth.extractRawText({ arrayBuffer });
+  const result = await extractRawText({ arrayBuffer });
   return result.value ?? "";
 }
 
