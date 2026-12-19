@@ -15,7 +15,7 @@ Deploys as a single Vercel project with no separate backend.
   - **Experience** (0.0 – 1.0)
   - **Final Score** = equal average scaled to `0–100%`
 - **Graceful demo mode** — if `GEMINI_API_KEY` is not set, a transparent demo evaluator scores resumes locally using JD overlap so the interface can still be explored immediately.
-- **Ranked inbox & reading pane** — sort candidates by score, filter by status (`All`, `Shortlisted`, `Rejected`) or minimum score, inspect strengths/gaps/fairness notes in a slide-over drawer, persist decisions in `localStorage`, and export to CSV.
+- **Ranked inbox & reading pane** — sort candidates by score, filter by status (`All`, `Shortlisted`, `Rejected`) or minimum score, inspect strengths/gaps/fairness notes in a slide-over drawer, and export to CSV. Each page load starts fresh and clears previous session results.
 
 ## Local Setup
 

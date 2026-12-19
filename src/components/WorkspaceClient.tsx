@@ -39,29 +39,17 @@ export function WorkspaceClient() {
   const [errors, setErrors] = useState<string[]>([]);
   const [liveMode, setLiveMode] = useState<boolean | null>(null);
   const [usedDemoMode, setUsedDemoMode] = useState(false);
-  const [hydrated, setHydrated] = useState(false);
 
   const cancelRef = useRef(false);
 
-  // Hydrate persisted state safely on the client to avoid hydration mismatches.
+  // Start fresh on every open/refresh and clear any previously cached localStorage entries.
   useEffect(() => {
     try {
-      const savedCandidates = localStorage.getItem(STORAGE_KEY_CANDIDATES);
-      if (savedCandidates) {
-        const parsed = JSON.parse(savedCandidates) as CandidateRecord[];
-        if (Array.isArray(parsed)) {
-          setCandidates(parsed);
-          if (parsed.some((c) => c.demoMode)) setUsedDemoMode(true);
-        }
-      }
-      const savedJd = localStorage.getItem(STORAGE_KEY_JD);
-      if (savedJd) setJobDescription(savedJd);
-      const savedRole = localStorage.getItem(STORAGE_KEY_ROLE);
-      if (savedRole) setRoleDomain(savedRole);
+      localStorage.removeItem(STORAGE_KEY_CANDIDATES);
+      localStorage.removeItem(STORAGE_KEY_JD);
+      localStorage.removeItem(STORAGE_KEY_ROLE);
     } catch {
       // Ignore storage access errors in restricted browsers.
-    } finally {
-      setHydrated(true);
     }
   }, []);
 
@@ -82,33 +70,6 @@ export function WorkspaceClient() {
       active = false;
     };
   }, []);
-
-  useEffect(() => {
-    if (!hydrated) return;
-    try {
-      localStorage.setItem(STORAGE_KEY_CANDIDATES, JSON.stringify(candidates));
-    } catch {
-      // Ignore quota errors.
-    }
-  }, [candidates, hydrated]);
-
-  useEffect(() => {
-    if (!hydrated) return;
-    try {
-      localStorage.setItem(STORAGE_KEY_JD, jobDescription);
-    } catch {
-      // Ignore quota errors.
-    }
-  }, [jobDescription, hydrated]);
-
-  useEffect(() => {
-    if (!hydrated) return;
-    try {
-      localStorage.setItem(STORAGE_KEY_ROLE, roleDomain);
-    } catch {
-      // Ignore quota errors.
-    }
-  }, [roleDomain, hydrated]);
 
   const handleLoadSample = () => {
     setErrors([]);
@@ -479,10 +440,10 @@ export function WorkspaceClient() {
         />
 
         {/* Quiet empty hint when nothing evaluated yet */}
-        {hydrated && candidates.length === 0 && !isEvaluating && (
+        {candidates.length === 0 && !isEvaluating && (
           <p className="text-center text-xs text-quiet-ink">
-            Reviewed candidates appear here ranked by match score. Decisions are
-            saved locally in your browser.
+            Reviewed candidates appear here ranked by match score. Export CSV
+            before refreshing to keep your results.
           </p>
         )}
       </main>
