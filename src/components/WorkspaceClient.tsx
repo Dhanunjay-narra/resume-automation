@@ -264,7 +264,7 @@ export function WorkspaceClient() {
     <div className="min-h-screen bg-canvas text-ink">
       <main className="mx-auto max-w-3xl px-5 py-10 sm:px-8 sm:py-14 space-y-10">
         {/* Minimal header */}
-        <header className="flex flex-wrap items-baseline justify-between gap-3">
+        <header className="flex flex-col items-center text-center gap-2.5">
           <div className="space-y-1">
             <h1 className="text-2xl font-semibold tracking-tight text-ink">
               Resume Automation
@@ -295,7 +295,7 @@ export function WorkspaceClient() {
                 htmlFor="jd-input"
                 className="text-sm font-medium text-ink"
               >
-                Paste the job description
+                Enter role details
               </label>
 
               <div className="flex items-center gap-3">
