@@ -31,7 +31,6 @@ const STORAGE_KEY_JD = "resume_review_jd_v1";
 const STORAGE_KEY_ROLE = "resume_review_role_v1";
 
 type WorkspaceTab = "setup" | "candidates";
-type ReviewMode = "gemini" | "fast";
 
 interface ApiErrorShape {
   error?: string;
@@ -60,7 +59,6 @@ class EvaluationApiError extends Error {
 
 export function WorkspaceClient() {
   const [activeTab, setActiveTab] = useState<WorkspaceTab>("setup");
-  const [reviewMode, setReviewMode] = useState<ReviewMode>("gemini");
   const [jobDescription, setJobDescription] = useState("");
   const [roleDomain, setRoleDomain] = useState(ROLE_DOMAINS[0].value);
   const [queuedFiles, setQueuedFiles] = useState<QueuedResume[]>([]);
@@ -160,15 +158,6 @@ export function WorkspaceClient() {
     []
   );
 
-  const handleClearAll = useCallback(() => {
-    setCandidates([]);
-    setSelectedCandidateId(null);
-    setUsedDemoMode(false);
-    setErrors([]);
-    setNotice(null);
-    setActiveTab("setup");
-  }, []);
-
   const toCandidateRecord = (
     evalResult: EvaluationResult,
     fileName: string,
@@ -243,13 +232,13 @@ export function WorkspaceClient() {
 
       const nextIndex = candidates.length + 1;
       const evalResult =
-        reviewMode === "fast" || liveMode === false
+        liveMode === false
           ? evaluateResumeLocally({
               resumeText: text,
               jobDescription: cleanJd,
               roleDomain,
               candidateIndex: nextIndex,
-              demoMode: liveMode === false,
+              demoMode: true,
             })
           : await callGeminiApi(text, cleanJd, nextIndex);
 
@@ -297,7 +286,7 @@ export function WorkspaceClient() {
     let quotaExhausted = false;
     let localFallbackCount = 0;
     let adaptiveDelayMs = 2000;
-    const useLocalOnly = reviewMode === "fast" || liveMode === false;
+    const useLocalOnly = liveMode === false;
 
     for (let i = 0; i < total; i++) {
       await waitWhilePaused();
@@ -713,38 +702,11 @@ export function WorkspaceClient() {
                     </div>
                   )}
 
-                  {/* Mode selector + submit row */}
+                  {/* Submit row */}
                   <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
-                    <div className="inline-flex items-center rounded-lg border border-hairline bg-canvas p-0.5 text-[11px]">
-                      <button
-                        type="button"
-                        disabled={isEvaluating}
-                        onClick={() => setReviewMode("gemini")}
-                        className={[
-                          "rounded-md px-2.5 py-1 font-medium transition-colors",
-                          reviewMode === "gemini"
-                            ? "bg-surface text-ink"
-                            : "text-muted hover:text-ink",
-                        ].join(" ")}
-                        title="Live Gemini evaluation with auto-pacing and local quota backup"
-                      >
-                        Gemini AI
-                      </button>
-                      <button
-                        type="button"
-                        disabled={isEvaluating}
-                        onClick={() => setReviewMode("fast")}
-                        className={[
-                          "rounded-md px-2.5 py-1 font-medium transition-colors",
-                          reviewMode === "fast"
-                            ? "bg-surface text-ink"
-                            : "text-muted hover:text-ink",
-                        ].join(" ")}
-                        title="Instant local screening for 100+ resumes with zero API limits"
-                      >
-                        Fast bulk
-                      </button>
-                    </div>
+                    <p className="text-xs text-quiet-ink">
+                      Personal details and pronouns are masked before scoring.
+                    </p>
 
                     <button
                       type="button"
@@ -835,7 +797,6 @@ export function WorkspaceClient() {
                   selectedId={selectedCandidateId}
                   onSelect={(candidate) => setSelectedCandidateId(candidate.id)}
                   onUpdateStatus={handleUpdateStatus}
-                  onClearAll={handleClearAll}
                 />
               </motion.div>
             )}

@@ -8,7 +8,6 @@ import {
   ChevronRight,
   Download,
   Search,
-  Trash2,
   X,
   XCircle,
 } from "lucide-react";
@@ -24,7 +23,6 @@ interface CandidateListProps {
   selectedId: string | null;
   onSelect: (candidate: CandidateRecord) => void;
   onUpdateStatus: (id: string, status: CandidateStatus) => void;
-  onClearAll: () => void;
 }
 
 type FilterTab = "all" | "shortlisted" | "rejected";
@@ -69,10 +67,8 @@ export function CandidateList({
   selectedId,
   onSelect,
   onUpdateStatus,
-  onClearAll,
 }: CandidateListProps) {
   const [filter, setFilter] = useState<FilterTab>("all");
-  const [minScore, setMinScore] = useState(0);
   const [searchQuery, setSearchQuery] = useState("");
   const [page, setPage] = useState(1);
 
@@ -93,7 +89,6 @@ export function CandidateList({
       .filter((c) => {
         if (filter === "shortlisted" && c.status !== "shortlisted") return false;
         if (filter === "rejected" && c.status !== "rejected") return false;
-        if (c.finalScore < minScore) return false;
         if (q) {
           const hay = [
             c.candidateLabel,
@@ -108,7 +103,7 @@ export function CandidateList({
         }
         return true;
       });
-  }, [candidates, filter, minScore, searchQuery]);
+  }, [candidates, filter, searchQuery]);
 
   const totalPages = Math.max(1, Math.ceil(ranked.length / PAGE_SIZE));
 
@@ -174,30 +169,19 @@ export function CandidateList({
           </span>
         </div>
 
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={() => exportCandidatesToCsv(ranked)}
-            disabled={ranked.length === 0}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-espresso px-3.5 py-2 text-xs font-medium tracking-wide text-espresso-text hover:bg-espresso-hover disabled:opacity-40 transition-colors"
-          >
-            <Download className="h-3.5 w-3.5" strokeWidth={1.85} />
-            Export CSV
-          </button>
-          <button
-            type="button"
-            onClick={onClearAll}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-hairline bg-canvas/70 px-3 py-2 text-xs text-muted hover:border-coral-border hover:bg-coral hover:text-coral-ink transition-colors"
-            title="Clear all evaluated candidates"
-          >
-            <Trash2 className="h-3.5 w-3.5" strokeWidth={1.75} />
-            Clear
-          </button>
-        </div>
+        <button
+          type="button"
+          onClick={() => exportCandidatesToCsv(ranked)}
+          disabled={ranked.length === 0}
+          className="inline-flex items-center gap-1.5 rounded-lg bg-espresso px-3.5 py-2 text-xs font-medium tracking-wide text-espresso-text hover:bg-espresso-hover disabled:opacity-40 transition-colors"
+        >
+          <Download className="h-3.5 w-3.5" strokeWidth={1.85} />
+          Export CSV
+        </button>
       </div>
 
-      {/* Count-above-label status tabs + min score slider */}
-      <div className="flex flex-wrap items-center justify-between gap-4 border-y border-hairline bg-canvas/45 px-5 sm:px-7">
+      {/* Count-above-label status tabs */}
+      <div className="flex items-stretch border-y border-hairline bg-canvas/45 px-5 sm:px-7">
         <div className="flex items-stretch gap-1">
           {tabs.map((tab) => {
             const active = filter === tab.id;
@@ -226,25 +210,6 @@ export function CandidateList({
             );
           })}
         </div>
-
-        <label className="flex items-center gap-2.5 py-2 text-xs text-muted">
-          <span>Min score</span>
-          <input
-            type="range"
-            min={0}
-            max={100}
-            step={5}
-            value={minScore}
-            onChange={(e) => {
-              setMinScore(Number(e.target.value));
-              setPage(1);
-            }}
-            className="calm-slider w-24 sm:w-28"
-          />
-          <span className="w-8 text-right font-medium text-ink tabular-nums">
-            {minScore}%
-          </span>
-        </label>
       </div>
 
       {/* Minimal search bar */}
