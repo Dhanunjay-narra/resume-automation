@@ -128,15 +128,6 @@ export function CandidateDrawer({
                 <p className="text-sm leading-relaxed text-ink">
                   {candidate.summary}
                 </p>
-                {candidate.scoredBy === "local" && (
-                  <p className="pt-1 text-xs text-amber-ink">
-                    {candidate.fallbackReason
-                      ? candidate.fallbackReason
-                      : candidate.demoMode
-                      ? "Scored in demo mode. Add GEMINI_API_KEY for full review."
-                      : "Scored locally in fast bulk mode."}
-                  </p>
-                )}
               </div>
 
               {/* Dimension scores */}

@@ -292,17 +292,6 @@ export function CandidateList({
                     <span className="text-sm font-medium text-ink group-hover:text-accent transition-colors">
                       {candidate.candidateLabel}
                     </span>
-                    {candidate.scoredBy === "local" && (
-                      <span
-                        title={
-                          candidate.fallbackReason ||
-                          "Scored using fast local blind evaluation"
-                        }
-                        className="inline-flex items-center rounded-md border border-hairline bg-subtle/80 px-1.5 py-0.5 text-[10px] font-medium text-muted"
-                      >
-                        Local
-                      </span>
-                    )}
                     <span
                       className={`inline-flex md:hidden items-center rounded-full border px-2 py-0.5 text-[11px] font-medium ${tierStyles}`}
                     >

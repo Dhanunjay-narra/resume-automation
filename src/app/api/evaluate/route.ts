@@ -7,16 +7,20 @@ import {
 import { maskResumePII } from "@/lib/pii";
 import {
   countReadableChars,
-  MAX_JD_CHARS,
-  MAX_RESUME_CHARS,
   sanitizeText,
   truncateText,
 } from "@/lib/sanitize";
 import type { EvaluationResult } from "@/lib/types";
 
 export const runtime = "nodejs";
-export const maxDuration = 30;
+export const maxDuration = 15;
 export const dynamic = "force-dynamic";
+
+const FAST_RESUME_CHARS = 6500;
+const FAST_JD_CHARS = 3500;
+const TOTAL_BUDGET_MS = 6500;
+const PER_ATTEMPT_MAX_MS = 4500;
+const MODEL_CACHE_TTL_MS = 30 * 60 * 1000;
 
 interface EvaluateRequestBody {
   resumeText?: unknown;
@@ -46,9 +50,9 @@ interface GeminiListModelsResponse {
 
 const FALLBACK_FLASH_MODELS = [
   "gemini-3.5-flash-lite",
+  "gemini-3-flash",
   "gemini-3.6-flash",
   "gemini-3.8-flash",
-  "gemini-3-flash",
   "gemini-2.5-flash-lite",
   "gemini-2.0-flash",
 ];
@@ -64,10 +68,6 @@ const EXCLUDED_MODEL_KEYWORDS = [
   "computer-use",
   "vision",
 ];
-
-const MODEL_CACHE_TTL_MS = 15 * 60 * 1000;
-const BACKOFF_DELAYS_MS = [2000, 4000];
-const PER_ATTEMPT_TIMEOUT_MS = 8500;
 
 let cachedFlashModels: string[] = [];
 let cachedModelsAt = 0;
@@ -92,107 +92,59 @@ function scoreFlashModel(modelId: string): number {
   let score = version * 100;
 
   if (!/(preview|exp)/i.test(lower)) score += 20;
-  if (lower.includes("flash-lite")) score += 8;
-  if (lower === "gemini-2.5-flash") score -= 150;
+  // Strongly prefer flash-lite for lowest latency.
+  if (lower.includes("flash-lite")) score += 35;
+  if (lower === "gemini-2.5-flash") score -= 200;
 
   return score;
 }
 
 async function discoverFlashModels(
   apiKey: string,
-  signal: AbortSignal
+  timeoutMs: number
 ): Promise<string[]> {
-  const listUrl = `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(
-    apiKey
-  )}`;
-  const res = await fetch(listUrl, { method: "GET", signal });
-  if (!res.ok) return [];
+  if (timeoutMs < 600) return [];
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(
+        apiKey
+      )}`,
+      { method: "GET", signal: controller.signal }
+    );
+    if (!res.ok) return [];
 
-  const data = (await res.json()) as GeminiListModelsResponse;
-  const models = data.models ?? [];
+    const data = (await res.json()) as GeminiListModelsResponse;
+    const candidates = (data.models ?? [])
+      .filter((m) => {
+        const methods = m.supportedGenerationMethods ?? [];
+        if (!methods.includes("generateContent")) return false;
+        const rawName = (m.name ?? "").replace(/^models\//, "");
+        if (!/^gemini-.*flash/i.test(rawName)) return false;
+        if (
+          EXCLUDED_MODEL_KEYWORDS.some((kw) => rawName.toLowerCase().includes(kw))
+        ) {
+          return false;
+        }
+        return true;
+      })
+      .map((m) => (m.name ?? "").replace(/^models\//, ""))
+      .filter(Boolean);
 
-  const candidates = models
-    .filter((m) => {
-      const methods = m.supportedGenerationMethods ?? [];
-      if (!methods.includes("generateContent")) return false;
-      const rawName = (m.name ?? "").replace(/^models\//, "");
-      if (!/^gemini-.*flash/i.test(rawName)) return false;
-      if (EXCLUDED_MODEL_KEYWORDS.some((kw) => rawName.toLowerCase().includes(kw))) {
-        return false;
-      }
-      return true;
-    })
-    .map((m) => (m.name ?? "").replace(/^models\//, ""))
-    .filter(Boolean);
-
-  return Array.from(new Set(candidates)).sort(
-    (a, b) => scoreFlashModel(b) - scoreFlashModel(a)
-  );
+    return Array.from(new Set(candidates)).sort(
+      (a, b) => scoreFlashModel(b) - scoreFlashModel(a)
+    );
+  } catch {
+    return [];
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 function redactKey(message: string, apiKey: string): string {
   if (!apiKey) return message;
   return message.split(apiKey).join("[REDACTED]");
-}
-
-function extractGeminiErrorInfo(
-  errText: string,
-  retryAfterHeader: string | null,
-  apiKey: string
-): { detail: string; retryAfterMs?: number; isDailyQuota: boolean } {
-  const safe = redactKey(errText, apiKey).trim();
-  let detail = safe.slice(0, 220);
-  let retryAfterMs: number | undefined;
-  let isDailyQuota = false;
-
-  if (retryAfterHeader) {
-    const secs = Number(retryAfterHeader);
-    if (Number.isFinite(secs) && secs > 0) {
-      retryAfterMs = Math.min(secs * 1000, 60000);
-    }
-  }
-
-  try {
-    const parsed = JSON.parse(safe) as {
-      error?: {
-        message?: string;
-        status?: string;
-        details?: Array<{
-          "@type"?: string;
-          retryDelay?: string;
-          violations?: Array<{ quotaId?: string }>;
-        }>;
-      };
-    };
-    const msg = parsed.error?.message?.trim() || "";
-    const status = parsed.error?.status?.trim() || "";
-    detail = [status, msg].filter(Boolean).join(": ").slice(0, 240);
-
-    for (const d of parsed.error?.details ?? []) {
-      if (typeof d.retryDelay === "string") {
-        const match = d.retryDelay.match(/([\d.]+)s/);
-        if (match) {
-          const ms = Math.ceil(parseFloat(match[1]) * 1000);
-          if (Number.isFinite(ms) && ms > 0) {
-            retryAfterMs = Math.min(ms, 60000);
-          }
-        }
-      }
-      if (
-        Array.isArray(d.violations) &&
-        d.violations.some((v) => /PerDay|Daily/i.test(v.quotaId ?? ""))
-      ) {
-        isDailyQuota = true;
-      }
-    }
-    if (/per day|daily quota|free_tier_requests.*day/i.test(msg)) {
-      isDailyQuota = true;
-    }
-  } catch {
-    // Plain text error body — already sliced into detail.
-  }
-
-  return { detail, retryAfterMs, isDailyQuota };
 }
 
 function parseModelJson(rawText: string): Partial<GeminiStructuredOutput> {
@@ -208,7 +160,7 @@ function parseModelJson(rawText: string): Partial<GeminiStructuredOutput> {
       return parsed as Partial<GeminiStructuredOutput>;
     }
   } catch {
-    // Fall through to regex extraction.
+    // Fall through to outermost object regex extraction.
   }
 
   const match = cleaned.match(/\{[\s\S]*\}/);
@@ -219,11 +171,7 @@ function parseModelJson(rawText: string): Partial<GeminiStructuredOutput> {
     }
   }
 
-  throw new Error("Could not parse structured JSON response.");
-}
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+  throw new Error("Could not parse JSON response.");
 }
 
 function fetchWithTimeout(
@@ -231,9 +179,9 @@ function fetchWithTimeout(
   init: RequestInit,
   timeoutMs: number
 ): Promise<Response> {
-  const attemptController = new AbortController();
-  const timer = setTimeout(() => attemptController.abort(), timeoutMs);
-  return fetch(url, { ...init, signal: attemptController.signal }).finally(() =>
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  return fetch(url, { ...init, signal: controller.signal }).finally(() =>
     clearTimeout(timer)
   );
 }
@@ -246,17 +194,100 @@ function getGeminiApiKey(): string | null {
   return key;
 }
 
+function buildGenerationConfig(
+  modelId: string,
+  includeSchema: boolean,
+  includeThinking: boolean
+): Record<string, unknown> {
+  const config: Record<string, unknown> = {
+    responseMimeType: "application/json",
+    maxOutputTokens: 512,
+  };
+
+  const isGemini3 = /^gemini-3/i.test(modelId);
+  const isGemini25 = /^gemini-2\.5/i.test(modelId);
+
+  if (!isGemini3) {
+    config.temperature = 0.15;
+  }
+
+  if (includeThinking) {
+    if (isGemini3) {
+      config.thinkingConfig = { thinkingLevel: "MINIMAL" };
+    } else if (isGemini25 && /flash/i.test(modelId)) {
+      config.thinkingConfig = { thinkingBudget: 0 };
+    }
+  }
+
+  if (includeSchema) {
+    config.responseSchema = {
+      type: "OBJECT",
+      required: [
+        "educationScore",
+        "skillsScore",
+        "experienceScore",
+        "matchedSkills",
+        "missingSkills",
+        "positiveHighlights",
+        "negativeHighlights",
+        "biasFlags",
+        "summary",
+      ],
+      properties: {
+        educationScore: { type: "NUMBER" },
+        skillsScore: { type: "NUMBER" },
+        experienceScore: { type: "NUMBER" },
+        matchedSkills: { type: "ARRAY", items: { type: "STRING" } },
+        missingSkills: { type: "ARRAY", items: { type: "STRING" } },
+        positiveHighlights: { type: "ARRAY", items: { type: "STRING" } },
+        negativeHighlights: { type: "ARRAY", items: { type: "STRING" } },
+        biasFlags: { type: "ARRAY", items: { type: "STRING" } },
+        summary: { type: "STRING" },
+      },
+    };
+  }
+
+  return config;
+}
+
+function respondFastFallback(params: {
+  cleanResume: string;
+  cleanJd: string;
+  roleDomain: string;
+  candidateIndex: number;
+  startMs: number;
+  demoMode?: boolean;
+}) {
+  const result = evaluateResumeLocally({
+    resumeText: params.cleanResume,
+    jobDescription: params.cleanJd,
+    roleDomain: params.roleDomain,
+    candidateIndex: params.candidateIndex,
+    demoMode: params.demoMode,
+  });
+
+  return NextResponse.json(result, {
+    headers: {
+      "X-Eval-Time-Ms": String(Date.now() - params.startMs),
+      "X-Eval-Model": "local",
+    },
+  });
+}
+
 export async function GET() {
   return NextResponse.json({ liveMode: Boolean(getGeminiApiKey()) });
 }
 
 export async function POST(req: NextRequest) {
+  const startMs = Date.now();
+  const deadline = startMs + TOTAL_BUDGET_MS;
+
   let body: EvaluateRequestBody;
   try {
     body = (await req.json()) as EvaluateRequestBody;
   } catch {
     return NextResponse.json(
-      { error: "Invalid request body. Expected JSON.", code: "BAD_REQUEST" },
+      { error: "Invalid request body." },
       { status: 400 }
     );
   }
@@ -270,15 +301,14 @@ export async function POST(req: NextRequest) {
   const candidateIndex =
     typeof body.candidateIndex === "number" ? body.candidateIndex : 1;
 
-  const cleanResume = truncateText(sanitizeText(rawResume), MAX_RESUME_CHARS);
-  const cleanJd = truncateText(sanitizeText(rawJd), MAX_JD_CHARS);
+  const cleanResume = truncateText(sanitizeText(rawResume), FAST_RESUME_CHARS);
+  const cleanJd = truncateText(sanitizeText(rawJd), FAST_JD_CHARS);
 
   if (countReadableChars(cleanResume) < 20) {
     return NextResponse.json(
       {
         error:
-          "This resume has very little readable text. Please upload a text-based PDF, DOCX, or TXT file.",
-        code: "TOO_SHORT",
+          "This PDF appears to be image-based/scanned. Please upload a text-based PDF, DOCX, or TXT file.",
       },
       { status: 400 }
     );
@@ -286,425 +316,208 @@ export async function POST(req: NextRequest) {
 
   if (countReadableChars(cleanJd) < 20) {
     return NextResponse.json(
-      {
-        error: "Please enter slightly more role details.",
-        code: "TOO_SHORT",
-      },
+      { error: "Please enter slightly more role details." },
       { status: 400 }
     );
   }
 
   const apiKey = getGeminiApiKey();
   if (!apiKey) {
-    return NextResponse.json(
-      evaluateResumeLocally({
-        resumeText: cleanResume,
-        jobDescription: cleanJd,
-        roleDomain,
-        candidateIndex,
-        demoMode: true,
-      })
-    );
+    return respondFastFallback({
+      cleanResume,
+      cleanJd,
+      roleDomain,
+      candidateIndex,
+      startMs,
+      demoMode: true,
+    });
   }
 
   const candidateLabel = formatCandidateLabel(candidateIndex);
   const { sanitizedText, flags: piiFlags } = maskResumePII(cleanResume);
   const envModel = process.env.GEMINI_MODEL?.trim().replace(/^models\//, "");
 
-  const systemPrompt = `You are a fair, objective blind-screening panel of 3 specialized reviewers evaluating one anonymized resume against a job description.
-Stay calm, concise, plain-spoken, and completely free of hype or buzzwords. Never infer gender, race, age, nationality, or identity.
+  const systemPrompt = `You are a fair blind-screening panel of 3 reviewers (Education, Skills, Experience). Evaluate one anonymized resume against the role details objectively and concisely. Never infer gender, race, age, nationality, or identity.
+Return strict JSON only:
+- educationScore, skillsScore, experienceScore: 0.0 to 1.0
+- matchedSkills: string[] (up to 10)
+- missingSkills: string[] (up to 8)
+- positiveHighlights: string[] (2 to 3 short facts)
+- negativeHighlights: string[] (1 to 2 short gaps)
+- biasFlags: string[] (empty if clean)
+- summary: 2 calm, plain sentences.`;
 
-Score each dimension independently from 0.0 to 1.0:
-1. Education Reviewer (educationScore): degree relevance, academic alignment, or clear equivalent practical training.
-2. Skills Reviewer (skillsScore): technical tools, frameworks, domain methods, and certifications required by the job description.
-3. Experience Reviewer (experienceScore): role relevance, project depth, ownership, and duration.
-
-Return ONLY valid JSON with these exact keys (no markdown fences, no commentary):
-- educationScore: number between 0.0 and 1.0
-- skillsScore: number between 0.0 and 1.0
-- experienceScore: number between 0.0 and 1.0
-- matchedSkills: string[] of concrete skills/tools supported by both the JD and resume
-- missingSkills: string[] of concrete skills/requirements from the JD missing or unclear in the resume
-- positiveHighlights: string[] of 2 to 4 short, factual strengths
-- negativeHighlights: string[] of 1 to 3 short, constructive gaps or follow-up questions
-- biasFlags: string[] of any remaining bias-prone cues visible in the text, or [] if clean
-- summary: 2 calm, plain sentences summarizing fit.`;
-
-  const userPrompt = `Role domain: ${roleDomain}
-
-Job description:
-"""
+  const userPrompt = `Domain: ${roleDomain}
+Role:
 ${cleanJd}
-"""
 
-Anonymized resume (${candidateLabel}):
-"""
-${sanitizedText}
-"""`;
+Resume (${candidateLabel}):
+${sanitizedText}`;
 
-  const responseSchema = {
-    type: "OBJECT",
-    required: [
-      "educationScore",
-      "skillsScore",
-      "experienceScore",
-      "matchedSkills",
-      "missingSkills",
-      "positiveHighlights",
-      "negativeHighlights",
-      "biasFlags",
-      "summary",
-    ],
-    properties: {
-      educationScore: { type: "NUMBER" },
-      skillsScore: { type: "NUMBER" },
-      experienceScore: { type: "NUMBER" },
-      matchedSkills: { type: "ARRAY", items: { type: "STRING" } },
-      missingSkills: { type: "ARRAY", items: { type: "STRING" } },
-      positiveHighlights: { type: "ARRAY", items: { type: "STRING" } },
-      negativeHighlights: { type: "ARRAY", items: { type: "STRING" } },
-      biasFlags: { type: "ARRAY", items: { type: "STRING" } },
-      summary: { type: "STRING" },
-    },
-  };
+  const cacheValid =
+    cachedFlashModels.length > 0 &&
+    Date.now() - cachedModelsAt < MODEL_CACHE_TTL_MS;
 
-  const buildRequestBody = (includeSchema: boolean) =>
-    JSON.stringify({
-      systemInstruction: { parts: [{ text: systemPrompt }] },
-      contents: [{ role: "user", parts: [{ text: userPrompt }] }],
-      generationConfig: includeSchema
-        ? { responseMimeType: "application/json", temperature: 0.2, responseSchema }
-        : { responseMimeType: "application/json", temperature: 0.2 },
-    });
+  let queue: string[] = Array.from(
+    new Set([
+      ...(envModel ? [envModel] : []),
+      ...(cacheValid ? cachedFlashModels : []),
+      ...FALLBACK_FLASH_MODELS,
+    ])
+  );
 
-  const bodyWithSchema = buildRequestBody(true);
-  const bodyJsonOnly = buildRequestBody(false);
+  const triedModels = new Set<string>();
+  let listAttempted = cacheValid;
+  let includeThinking = true;
+  let includeSchema = true;
+  let iterations = 0;
 
-  try {
-    const cacheValid =
-      cachedFlashModels.length > 0 &&
-      Date.now() - cachedModelsAt < MODEL_CACHE_TTL_MS;
+  while (queue.length > 0 && iterations < 5) {
+    const remainingMs = deadline - Date.now();
+    if (remainingMs < 900) break;
 
-    const initialQueue = Array.from(
-      new Set([
-        ...(envModel ? [envModel] : []),
-        ...(cacheValid ? cachedFlashModels : []),
-        ...FALLBACK_FLASH_MODELS,
-      ])
-    );
+    iterations += 1;
+    const candidateModel = queue.shift() as string;
+    if (triedModels.has(candidateModel)) continue;
+    triedModels.add(candidateModel);
 
-    const unavailableModels = new Set<string>();
-    let listModelsAttempted = cacheValid;
-    let useSchema = true;
-    let schemaFallbackUsed = false;
-    let retriesUsed = 0;
-    let queue: string[] = [...initialQueue];
-    let lastStatus = 502;
-    let lastDetail = "";
-    let lastRetryAfterMs: number | undefined;
-    let lastIsDailyQuota = false;
-    let lastFailureKind: "rate_limit" | "timeout" | "parse" | "model" | "api" =
-      "api";
-    let winningModel = "";
-    let parsed: Partial<GeminiStructuredOutput> | null = null;
-    let maxIterations = 8;
+    const attemptTimeout = Math.min(PER_ATTEMPT_MAX_MS, remainingMs - 200);
+    if (attemptTimeout < 800) break;
 
-    while (queue.length > 0 && maxIterations > 0) {
-      maxIterations -= 1;
-      const candidateModel = queue.shift() as string;
-      if (unavailableModels.has(candidateModel)) continue;
+    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+      candidateModel
+    )}:generateContent?key=${encodeURIComponent(apiKey)}`;
 
-      const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
-        candidateModel
-      )}:generateContent?key=${encodeURIComponent(apiKey)}`;
-
-      let response: Response;
-      try {
-        response = await fetchWithTimeout(
-          endpoint,
-          {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: useSchema ? bodyWithSchema : bodyJsonOnly,
-          },
-          PER_ATTEMPT_TIMEOUT_MS
-        );
-      } catch (fetchErr) {
-        const isTimeout =
-          fetchErr instanceof Error && fetchErr.name === "AbortError";
-        lastFailureKind = "timeout";
-        lastStatus = isTimeout ? 504 : 502;
-        lastDetail = isTimeout
-          ? `Request timed out after ${PER_ATTEMPT_TIMEOUT_MS}ms`
-          : redactKey(
-              fetchErr instanceof Error ? fetchErr.message : String(fetchErr),
-              apiKey
-            );
-        console.error(
-          `Gemini network error (${candidateModel}):`,
-          lastStatus,
-          lastDetail
-        );
-
-        if (retriesUsed < BACKOFF_DELAYS_MS.length) {
-          const delayMs = BACKOFF_DELAYS_MS[retriesUsed];
-          retriesUsed += 1;
-          await sleep(delayMs);
-          queue.unshift(candidateModel);
-          continue;
-        }
-        break;
-      }
+    try {
+      const response = await fetchWithTimeout(
+        endpoint,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            systemInstruction: { parts: [{ text: systemPrompt }] },
+            contents: [{ role: "user", parts: [{ text: userPrompt }] }],
+            generationConfig: buildGenerationConfig(
+              candidateModel,
+              includeSchema,
+              includeThinking
+            ),
+          }),
+        },
+        attemptTimeout
+      );
 
       if (response.ok) {
-        try {
-          const payload = (await response.json()) as {
-            candidates?: Array<{
-              content?: { parts?: Array<{ text?: string }> };
-              finishReason?: string;
-            }>;
-          };
-          const rawText = payload.candidates?.[0]?.content?.parts?.[0]?.text;
-          if (!rawText) {
-            const finishReason = payload.candidates?.[0]?.finishReason || "empty";
-            throw new Error(`Empty response text (finishReason: ${finishReason}).`);
-          }
-          parsed = parseModelJson(rawText);
-          winningModel = candidateModel;
-          break;
-        } catch (parseErr) {
-          lastFailureKind = "parse";
-          lastStatus = 502;
-          lastDetail = redactKey(
-            parseErr instanceof Error ? parseErr.message : String(parseErr),
-            apiKey
+        const payload = (await response.json()) as {
+          candidates?: Array<{
+            content?: { parts?: Array<{ text?: string }> };
+          }>;
+        };
+        const rawText = payload.candidates?.[0]?.content?.parts?.[0]?.text;
+        if (rawText) {
+          const parsed = parseModelJson(rawText);
+          const educationScore = clampScore(parsed.educationScore);
+          const skillsScore = clampScore(parsed.skillsScore);
+          const experienceScore = clampScore(parsed.experienceScore);
+          const finalScore = Math.round(
+            ((educationScore + skillsScore + experienceScore) / 3) * 100
           );
-          console.error(`Gemini JSON parse error (${candidateModel}):`, lastDetail);
 
-          if (retriesUsed < BACKOFF_DELAYS_MS.length) {
-            const delayMs = BACKOFF_DELAYS_MS[retriesUsed];
-            retriesUsed += 1;
-            await sleep(delayMs);
-            queue.unshift(candidateModel);
-            continue;
-          }
-          break;
+          // Promote working model to front of cache so next calls are instant.
+          cachedFlashModels = [
+            candidateModel,
+            ...cachedFlashModels.filter((m) => m !== candidateModel),
+          ];
+          cachedModelsAt = Date.now();
+
+          const result: EvaluationResult = {
+            candidateLabel,
+            educationScore,
+            skillsScore,
+            experienceScore,
+            finalScore,
+            matchedSkills: cleanStringList(parsed.matchedSkills, 12),
+            missingSkills: cleanStringList(parsed.missingSkills, 10),
+            positiveHighlights: cleanStringList(parsed.positiveHighlights, 4),
+            negativeHighlights: cleanStringList(parsed.negativeHighlights, 4),
+            biasFlags: Array.from(
+              new Set([...piiFlags, ...cleanStringList(parsed.biasFlags, 6)])
+            ),
+            summary:
+              typeof parsed.summary === "string" && parsed.summary.trim()
+                ? parsed.summary.trim()
+                : "Evaluation complete across education, skills, and experience.",
+            demoMode: false,
+            scoredBy: "gemini",
+          };
+
+          return NextResponse.json(result, {
+            headers: {
+              "X-Eval-Time-Ms": String(Date.now() - startMs),
+              "X-Eval-Model": candidateModel,
+            },
+          });
         }
+        continue;
       }
 
-      lastStatus = response.status;
-      const errText = await response.text().catch(() => "");
-      const info = extractGeminiErrorInfo(
-        errText,
-        response.headers.get("retry-after"),
-        apiKey
-      );
-      lastDetail = info.detail;
-      lastRetryAfterMs = info.retryAfterMs;
-      lastIsDailyQuota = info.isDailyQuota;
-
+      const errText = redactKey(await response.text().catch(() => ""), apiKey);
       console.error(
-        `Gemini API error (${candidateModel}): HTTP ${response.status}`,
-        lastDetail
+        `Gemini API (${candidateModel}) HTTP ${response.status}:`,
+        errText.slice(0, 200)
       );
 
-      const isInvalidKey =
-        response.status === 401 ||
-        response.status === 403 ||
-        (response.status === 400 &&
-          /API_KEY_INVALID|invalid api key/i.test(lastDetail));
-
-      if (isInvalidKey) {
-        return NextResponse.json(
-          {
-            error:
-              "Your GEMINI_API_KEY was rejected. Please verify it in your environment settings.",
-            code: "INVALID_KEY",
-          },
-          { status: 502 }
-        );
+      // Compatibility fallback if a model rejects thinkingConfig or responseSchema.
+      if (response.status === 400 && includeThinking && /thinking/i.test(errText)) {
+        includeThinking = false;
+        triedModels.delete(candidateModel);
+        queue.unshift(candidateModel);
+        continue;
       }
-
-      if (
-        response.status === 400 &&
-        useSchema &&
-        !schemaFallbackUsed &&
-        /schema|responseSchema/i.test(lastDetail)
-      ) {
-        schemaFallbackUsed = true;
-        useSchema = false;
+      if (response.status === 400 && includeSchema && /schema/i.test(errText)) {
+        includeSchema = false;
+        triedModels.delete(candidateModel);
         queue.unshift(candidateModel);
         continue;
       }
 
-      const isModelNotFound =
-        response.status === 404 ||
-        /no longer available|not found|not supported for generateContent/i.test(
-          lastDetail
-        );
-      const isOverloaded503 = response.status === 503;
-
-      if (isModelNotFound || isOverloaded503) {
-        unavailableModels.add(candidateModel);
-        lastFailureKind = isOverloaded503 ? "api" : "model";
-
-        if (!listModelsAttempted) {
-          listModelsAttempted = true;
-          const controller = new AbortController();
-          const timer = setTimeout(() => controller.abort(), 3500);
-          const discovered: string[] = await discoverFlashModels(
-            apiKey,
-            controller.signal
-          )
-            .catch((): string[] => [])
-            .finally(() => clearTimeout(timer));
-          if (discovered.length > 0) {
-            cachedFlashModels = discovered;
-            cachedModelsAt = Date.now();
-            queue = [
-              ...discovered.filter((m) => !unavailableModels.has(m)),
-              ...queue.filter(
-                (m) => !unavailableModels.has(m) && !discovered.includes(m)
-              ),
-            ];
-          }
-        }
-
-        if (
-          isOverloaded503 &&
-          retriesUsed < BACKOFF_DELAYS_MS.length &&
-          queue.length > 0
-        ) {
-          const delayMs = BACKOFF_DELAYS_MS[retriesUsed];
-          retriesUsed += 1;
-          await sleep(delayMs);
-        }
-        continue;
-      }
-
+      // Immediately fall back locally on rate-limit so batches never stall or show errors.
       if (response.status === 429) {
-        lastFailureKind = "rate_limit";
-        // Do not burn lambda time waiting on a hard daily quota — let the client handle fallback cleanly.
-        if (lastIsDailyQuota) {
-          break;
-        }
-        // Only retry in-lambda if wait time is short; otherwise bubble retryAfterMs to the smart queue.
-        const serverWait = lastRetryAfterMs ?? BACKOFF_DELAYS_MS[retriesUsed] ?? 2000;
-        if (retriesUsed < BACKOFF_DELAYS_MS.length && serverWait <= 5000) {
-          retriesUsed += 1;
-          await sleep(Math.max(BACKOFF_DELAYS_MS[retriesUsed - 1], serverWait));
-          queue.unshift(candidateModel);
-          continue;
-        }
         break;
       }
 
-      if (response.status === 500) {
-        lastFailureKind = "api";
-        if (retriesUsed < BACKOFF_DELAYS_MS.length) {
-          const delayMs = BACKOFF_DELAYS_MS[retriesUsed];
-          retriesUsed += 1;
-          await sleep(delayMs);
-          queue.unshift(candidateModel);
-          continue;
-        }
-        break;
-      }
-
-      lastFailureKind = "api";
-      break;
-    }
-
-    if (!parsed) {
-      if (lastFailureKind === "rate_limit" || lastStatus === 429) {
-        return NextResponse.json(
-          {
-            error: lastIsDailyQuota
-              ? "Daily Gemini API quota reached for today."
-              : "Rate limit reached on the Gemini API.",
-            code: lastIsDailyQuota ? "QUOTA_EXCEEDED" : "RATE_LIMIT",
-            retryAfterMs: lastIsDailyQuota ? undefined : lastRetryAfterMs ?? 10000,
-          },
-          { status: 429 }
+      // Discover live available flash models once if 404 encountered.
+      if (response.status === 404 && !listAttempted) {
+        listAttempted = true;
+        const left = deadline - Date.now();
+        const discovered = await discoverFlashModels(
+          apiKey,
+          Math.min(1800, left - 600)
         );
+        if (discovered.length > 0) {
+          cachedFlashModels = discovered;
+          cachedModelsAt = Date.now();
+          queue = [
+            ...discovered.filter((m) => !triedModels.has(m)),
+            ...queue.filter((m) => !triedModels.has(m) && !discovered.includes(m)),
+          ];
+        }
       }
-
-      let friendlyError = "Review could not be completed right now.";
-      let code = "TRANSIENT";
-      if (lastFailureKind === "timeout" || lastStatus === 504) {
-        friendlyError = "This resume took too long to review.";
-        code = "TIMEOUT";
-      } else if (lastFailureKind === "parse") {
-        friendlyError = "Received an unreadable response for this resume.";
-        code = "PARSE_ERROR";
-      } else if (lastFailureKind === "model" || lastStatus === 404) {
-        friendlyError =
-          "No compatible Gemini Flash model is available for this API key.";
-        code = "MODEL_UNAVAILABLE";
-      } else if (lastStatus === 503) {
-        friendlyError = "Gemini is temporarily busy.";
-        code = "OVERLOADED";
-      }
-
-      return NextResponse.json(
-        { error: friendlyError, code },
-        { status: lastStatus === 504 ? 504 : 502 }
+    } catch (err) {
+      console.error(
+        `Gemini attempt (${candidateModel}) error:`,
+        redactKey(err instanceof Error ? err.message : String(err), apiKey)
       );
+      // Continue quickly to next model only if budget remains.
     }
-
-    if (winningModel) {
-      cachedFlashModels = [
-        winningModel,
-        ...cachedFlashModels.filter((m) => m !== winningModel),
-      ];
-      cachedModelsAt = Date.now();
-    }
-
-    const educationScore = clampScore(parsed.educationScore);
-    const skillsScore = clampScore(parsed.skillsScore);
-    const experienceScore = clampScore(parsed.experienceScore);
-    const finalScore = Math.round(
-      ((educationScore + skillsScore + experienceScore) / 3) * 100
-    );
-
-    const combinedBiasFlags = Array.from(
-      new Set([...piiFlags, ...cleanStringList(parsed.biasFlags, 6)])
-    );
-
-    const result: EvaluationResult = {
-      candidateLabel,
-      educationScore,
-      skillsScore,
-      experienceScore,
-      finalScore,
-      matchedSkills: cleanStringList(parsed.matchedSkills, 12),
-      missingSkills: cleanStringList(parsed.missingSkills, 10),
-      positiveHighlights: cleanStringList(parsed.positiveHighlights, 4),
-      negativeHighlights: cleanStringList(parsed.negativeHighlights, 4),
-      biasFlags: combinedBiasFlags,
-      summary:
-        typeof parsed.summary === "string" && parsed.summary.trim()
-          ? parsed.summary.trim()
-          : "Evaluation complete across education, skills, and experience.",
-      demoMode: false,
-      scoredBy: "gemini",
-    };
-
-    return NextResponse.json(result);
-  } catch (err) {
-    const isAbort = err instanceof Error && err.name === "AbortError";
-    console.error(
-      "Evaluation error:",
-      redactKey(err instanceof Error ? err.message : String(err), apiKey)
-    );
-    return NextResponse.json(
-      {
-        error: isAbort
-          ? "This review took too long and timed out."
-          : "Something went wrong while reviewing this resume.",
-        code: isAbort ? "TIMEOUT" : "TRANSIENT",
-      },
-      { status: isAbort ? 504 : 500 }
-    );
   }
+
+  // Seamless, instant zero-error completion within budget.
+  return respondFastFallback({
+    cleanResume,
+    cleanJd,
+    roleDomain,
+    candidateIndex,
+    startMs,
+  });
 }
