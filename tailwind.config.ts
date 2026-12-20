@@ -20,6 +20,12 @@ const config: Config = {
           DEFAULT: "#6B4F3A",
           hover: "#553E2D",
         },
+        espresso: {
+          DEFAULT: "#4D3C2F",
+          hover: "#3E3025",
+          text: "#F3EAE0",
+          muted: "#C8B8A6",
+        },
         sage: {
           DEFAULT: "#E9F0E7",
           ink: "#2F5E41",
@@ -40,6 +46,7 @@ const config: Config = {
       },
       fontFamily: {
         sans: ["var(--font-inter)", "Inter", "ui-sans-serif", "system-ui", "sans-serif"],
+        serif: ["var(--font-fraunces)", "Georgia", "ui-serif", "serif"],
       },
     },
   },

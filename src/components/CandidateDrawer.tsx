@@ -81,7 +81,7 @@ export function CandidateDrawer({
             <div className="flex items-start justify-between gap-4 border-b border-hairline px-6 py-5">
               <div className="space-y-1.5">
                 <div className="flex flex-wrap items-center gap-2">
-                  <h3 className="text-lg font-semibold tracking-tight text-ink">
+                  <h3 className="font-serif text-xl font-medium tracking-tight text-ink">
                     {candidate.candidateLabel}
                   </h3>
                   <span
