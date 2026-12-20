@@ -127,13 +127,33 @@ async function readPdfFile(file: File): Promise<string> {
   pdfjsLib.GlobalWorkerOptions.workerSrc = `https://unpkg.com/pdfjs-dist@${version}/build/pdf.worker.min.mjs`;
 
   const arrayBuffer = await file.arrayBuffer();
-  let pdf;
+  const loadingTask = pdfjsLib.getDocument({
+    data: arrayBuffer,
+    useSystemFonts: true,
+    stopAtErrors: false,
+  });
+
+  let pdf: Awaited<typeof loadingTask.promise> | null = null;
   try {
-    const loadingTask = pdfjsLib.getDocument({
-      data: arrayBuffer,
-      useSystemFonts: true,
-    });
     pdf = await loadingTask.promise;
+
+    const pages: string[] = [];
+    const maxPages = Math.min(pdf.numPages, 15);
+    for (let pageNum = 1; pageNum <= maxPages; pageNum++) {
+      try {
+        const page = await pdf.getPage(pageNum);
+        const content = await page.getTextContent();
+        const pageText = buildPdfPageText(content.items);
+        if (pageText) {
+          pages.push(pageText);
+        }
+        page.cleanup();
+      } catch {
+        // Skip an unreadable single page and keep extracting the rest.
+      }
+    }
+
+    return pages.join("\n\n");
   } catch (err) {
     const name = err instanceof Error ? err.name : "";
     if (name === "PasswordException") {
@@ -144,24 +164,19 @@ async function readPdfFile(file: File): Promise<string> {
     throw new Error(
       `Could not open "${file.name}". Please make sure it is a valid, uncorrupted PDF.`
     );
-  }
-
-  const pages: string[] = [];
-  const maxPages = Math.min(pdf.numPages, 15);
-  for (let pageNum = 1; pageNum <= maxPages; pageNum++) {
+  } finally {
+    // Always release PDF memory so bulk batches of 100+ files keep RAM flat.
     try {
-      const page = await pdf.getPage(pageNum);
-      const content = await page.getTextContent();
-      const pageText = buildPdfPageText(content.items);
-      if (pageText) {
-        pages.push(pageText);
-      }
+      if (pdf) await pdf.destroy();
     } catch {
-      // Skip an unreadable single page and keep extracting the rest.
+      // Ignore cleanup errors.
+    }
+    try {
+      await loadingTask.destroy();
+    } catch {
+      // Ignore cleanup errors.
     }
   }
-
-  return pages.join("\n\n");
 }
 
 /**

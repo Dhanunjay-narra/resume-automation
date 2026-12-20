@@ -27,6 +27,8 @@ export interface EvaluationResult {
   biasFlags: string[];
   summary: string;
   demoMode?: boolean;
+  scoredBy?: "gemini" | "local";
+  fallbackReason?: string;
 }
 
 export interface CandidateRecord extends EvaluationResult {

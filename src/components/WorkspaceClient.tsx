@@ -1,12 +1,22 @@
 "use client";
 
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import { AlertCircle, FileText, Loader2, RotateCw, Users, X } from "lucide-react";
+import {
+  AlertCircle,
+  FileText,
+  Loader2,
+  Pause,
+  Play,
+  RotateCw,
+  Users,
+  X,
+} from "lucide-react";
 import { AnimatePresence, motion } from "framer-motion";
 import { CandidateDrawer } from "@/components/CandidateDrawer";
 import { CandidateList } from "@/components/CandidateList";
 import { ResumeDropzone } from "@/components/ResumeDropzone";
 import { extractResumeText } from "@/lib/fileParser";
+import { evaluateResumeLocally } from "@/lib/localScorer";
 import { MAX_JD_CHARS, sanitizeText, truncateText } from "@/lib/sanitize";
 import {
   ROLE_DOMAINS,
@@ -21,9 +31,36 @@ const STORAGE_KEY_JD = "resume_review_jd_v1";
 const STORAGE_KEY_ROLE = "resume_review_role_v1";
 
 type WorkspaceTab = "setup" | "candidates";
+type ReviewMode = "gemini" | "fast";
+
+interface ApiErrorShape {
+  error?: string;
+  code?: string;
+  retryAfterMs?: number;
+}
+
+class EvaluationApiError extends Error {
+  code?: string;
+  status: number;
+  retryAfterMs?: number;
+
+  constructor(
+    message: string,
+    status: number,
+    code?: string,
+    retryAfterMs?: number
+  ) {
+    super(message);
+    this.name = "EvaluationApiError";
+    this.status = status;
+    this.code = code;
+    this.retryAfterMs = retryAfterMs;
+  }
+}
 
 export function WorkspaceClient() {
   const [activeTab, setActiveTab] = useState<WorkspaceTab>("setup");
+  const [reviewMode, setReviewMode] = useState<ReviewMode>("gemini");
   const [jobDescription, setJobDescription] = useState("");
   const [roleDomain, setRoleDomain] = useState(ROLE_DOMAINS[0].value);
   const [queuedFiles, setQueuedFiles] = useState<QueuedResume[]>([]);
@@ -32,13 +69,20 @@ export function WorkspaceClient() {
     null
   );
   const [isEvaluating, setIsEvaluating] = useState(false);
+  const [isPaused, setIsPaused] = useState(false);
   const [retryingId, setRetryingId] = useState<string | null>(null);
-  const [progress, setProgress] = useState({ current: 0, total: 0, label: "" });
+  const [progress, setProgress] = useState({
+    current: 0,
+    total: 0,
+    label: "",
+  });
+  const [notice, setNotice] = useState<string | null>(null);
   const [errors, setErrors] = useState<string[]>([]);
   const [liveMode, setLiveMode] = useState<boolean | null>(null);
   const [usedDemoMode, setUsedDemoMode] = useState(false);
 
   const cancelRef = useRef(false);
+  const pausedRef = useRef(false);
 
   // Start fresh on every open/refresh and clear any previously cached localStorage entries.
   useEffect(() => {
@@ -69,6 +113,44 @@ export function WorkspaceClient() {
     };
   }, []);
 
+  const sleepCancelable = async (ms: number) => {
+    const step = 150;
+    let elapsed = 0;
+    while (elapsed < ms) {
+      if (cancelRef.current) return;
+      await new Promise<void>((resolve) =>
+        setTimeout(resolve, Math.min(step, ms - elapsed))
+      );
+      elapsed += step;
+    }
+  };
+
+  const waitWhilePaused = async () => {
+    while (pausedRef.current && !cancelRef.current) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 150));
+    }
+  };
+
+  const waitWithCountdown = async (ms: number, prefix: string, cur: number, total: number) => {
+    let remainingSec = Math.max(1, Math.ceil(ms / 1000));
+    while (remainingSec > 0 && !cancelRef.current) {
+      await waitWhilePaused();
+      if (cancelRef.current) return;
+      setProgress({
+        current: cur,
+        total,
+        label: `${prefix} (${remainingSec}s)...`,
+      });
+      await sleepCancelable(1000);
+      remainingSec -= 1;
+    }
+  };
+
+  const handleTogglePause = () => {
+    pausedRef.current = !pausedRef.current;
+    setIsPaused(pausedRef.current);
+  };
+
   const handleUpdateStatus = useCallback(
     (id: string, status: CandidateStatus) => {
       setCandidates((prev) =>
@@ -83,61 +165,54 @@ export function WorkspaceClient() {
     setSelectedCandidateId(null);
     setUsedDemoMode(false);
     setErrors([]);
+    setNotice(null);
     setActiveTab("setup");
   }, []);
 
-  const evaluateSingleItem = async (
-    item: QueuedResume,
-    trimmedJd: string,
+  const toCandidateRecord = (
+    evalResult: EvaluationResult,
+    fileName: string,
     candidateIndex: number
-  ): Promise<CandidateRecord> => {
-    const rawText = item.preloadedText
-      ? item.preloadedText
-      : item.file
-      ? await extractResumeText(item.file)
-      : "";
+  ): CandidateRecord => ({
+    ...evalResult,
+    id: `${Date.now()}-${candidateIndex}-${Math.random().toString(36).slice(2, 7)}`,
+    fileName,
+    roleDomain,
+    status: "none",
+    evaluatedAt: new Date().toISOString(),
+  });
 
-    if (!rawText.trim()) {
-      throw new Error(
-        `No readable text found in "${item.name}". Please upload a text-based PDF, DOCX, or TXT file.`
-      );
-    }
-
+  const callGeminiApi = async (
+    rawText: string,
+    cleanJd: string,
+    candidateIndex: number
+  ): Promise<EvaluationResult> => {
     const response = await fetch("/api/evaluate", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         resumeText: rawText,
-        jobDescription: trimmedJd,
+        jobDescription: cleanJd,
         roleDomain,
         candidateIndex,
       }),
     });
 
     const data = (await response.json().catch(() => ({}))) as
-      | (EvaluationResult & { error?: string })
-      | { error?: string };
+      | (EvaluationResult & ApiErrorShape)
+      | ApiErrorShape;
 
     if (!response.ok || ("error" in data && !("finalScore" in data))) {
-      throw new Error(
-        ("error" in data && data.error) ||
-          "Review could not be completed right now. Click Retry to try again."
+      const errData = data as ApiErrorShape;
+      throw new EvaluationApiError(
+        errData.error || "Review could not be completed right now.",
+        response.status,
+        errData.code,
+        errData.retryAfterMs
       );
     }
 
-    const evalResult = data as EvaluationResult;
-    if (evalResult.demoMode) {
-      setUsedDemoMode(true);
-    }
-
-    return {
-      ...evalResult,
-      id: `${Date.now()}-${candidateIndex}-${Math.random().toString(36).slice(2, 7)}`,
-      fileName: item.name,
-      roleDomain,
-      status: "none",
-      evaluatedAt: new Date().toISOString(),
-    };
+    return data as EvaluationResult;
   };
 
   const handleRetryFile = async (id: string) => {
@@ -154,11 +229,33 @@ export function WorkspaceClient() {
     setRetryingId(id);
 
     try {
-      const newRecord = await evaluateSingleItem(
-        item,
-        cleanJd,
-        candidates.length + 1
-      );
+      const text = item.preloadedText
+        ? item.preloadedText
+        : item.file
+        ? await extractResumeText(item.file)
+        : "";
+
+      if (!text.trim()) {
+        throw new Error(
+          `No readable text found in "${item.name}". Please upload a text-based PDF, DOCX, or TXT file.`
+        );
+      }
+
+      const nextIndex = candidates.length + 1;
+      const evalResult =
+        reviewMode === "fast" || liveMode === false
+          ? evaluateResumeLocally({
+              resumeText: text,
+              jobDescription: cleanJd,
+              roleDomain,
+              candidateIndex: nextIndex,
+              demoMode: liveMode === false,
+            })
+          : await callGeminiApi(text, cleanJd, nextIndex);
+
+      if (evalResult.demoMode) setUsedDemoMode(true);
+
+      const newRecord = toCandidateRecord(evalResult, item.name, nextIndex);
       setCandidates((prev) => [...prev, newRecord]);
       setQueuedFiles((prev) => prev.filter((f) => f.id !== id));
     } catch (err) {
@@ -186,16 +283,24 @@ export function WorkspaceClient() {
     }
 
     setErrors([]);
+    setNotice(null);
     setIsEvaluating(true);
+    setIsPaused(false);
     cancelRef.current = false;
+    pausedRef.current = false;
 
     const snapshot = queuedFiles.map((f) => ({ ...f, error: undefined }));
     const total = snapshot.length;
     const remainingFiles: QueuedResume[] = [];
     let nextIndex = candidates.length + 1;
-    let addedCount = 0;
+    let switchedToCandidates = false;
+    let quotaExhausted = false;
+    let localFallbackCount = 0;
+    let adaptiveDelayMs = 2000;
+    const useLocalOnly = reviewMode === "fast" || liveMode === false;
 
     for (let i = 0; i < total; i++) {
+      await waitWhilePaused();
       if (cancelRef.current) {
         remainingFiles.push(...snapshot.slice(i));
         break;
@@ -205,47 +310,150 @@ export function WorkspaceClient() {
       setProgress({
         current: i + 1,
         total,
-        label: `Reviewing resumes (${i + 1} of ${total})...`,
+        label: `Reviewing ${i + 1} of ${total}...`,
       });
 
+      // 1. Parse file lazily one-by-one (flat RAM even for 100+ PDFs).
+      let extractedText = "";
       try {
-        const newRecord = await evaluateSingleItem(item, cleanJd, nextIndex);
-        nextIndex += 1;
-        addedCount += 1;
-        setCandidates((prev) => [...prev, newRecord]);
-      } catch (err) {
+        extractedText = item.preloadedText
+          ? item.preloadedText
+          : item.file
+          ? await extractResumeText(item.file)
+          : "";
+
+        if (!extractedText.trim()) {
+          throw new Error(
+            `No readable text found in "${item.name}". Please upload a text-based PDF, DOCX, or TXT file.`
+          );
+        }
+      } catch (parseErr) {
         const message =
-          err instanceof Error
-            ? err.message
-            : "Something went wrong reading this file. Click Retry to try again.";
+          parseErr instanceof Error
+            ? parseErr.message
+            : `Could not read "${item.name}".`;
         remainingFiles.push({ ...item, error: message });
+        // Yield briefly so the UI stays fluid when skipping unreadable files.
+        await sleepCancelable(0);
+        continue;
       }
 
-      // Pause 2s between sequential resume calls to stay comfortably within free-tier rate limits.
-      if (i < total - 1 && !cancelRef.current) {
-        await new Promise<void>((resolve) => {
-          const timer = setTimeout(() => {
-            clearInterval(check);
-            resolve();
-          }, 2000);
-          const check = setInterval(() => {
-            if (cancelRef.current) {
-              clearTimeout(timer);
-              clearInterval(check);
-              resolve();
-            }
-          }, 150);
+      // 2. Evaluate — fast local mode OR live Gemini with adaptive cooldown & zero-crash fallback.
+      let result: EvaluationResult | null = null;
+
+      if (useLocalOnly || quotaExhausted) {
+        result = evaluateResumeLocally({
+          resumeText: extractedText,
+          jobDescription: cleanJd,
+          roleDomain,
+          candidateIndex: nextIndex,
+          demoMode: liveMode === false,
+          fallbackReason: quotaExhausted
+            ? "Scored locally after reaching today's Gemini quota."
+            : undefined,
         });
+        if (result.demoMode) setUsedDemoMode(true);
+        if (quotaExhausted) localFallbackCount += 1;
+        // Let the browser paint smoothly every item during 100-resume fast runs.
+        await new Promise<void>((resolve) => setTimeout(resolve, 16));
+      } else {
+        try {
+          result = await callGeminiApi(extractedText, cleanJd, nextIndex);
+          if (result.demoMode) setUsedDemoMode(true);
+          // Gently relax adaptive delay back toward 2s after healthy responses.
+          adaptiveDelayMs = Math.max(2000, adaptiveDelayMs - 250);
+        } catch (err) {
+          const apiErr = err instanceof EvaluationApiError ? err : null;
+
+          if (apiErr?.code === "INVALID_KEY") {
+            setErrors([apiErr.message]);
+            remainingFiles.push(...snapshot.slice(i));
+            break;
+          }
+
+          if (apiErr?.code === "QUOTA_EXCEEDED") {
+            quotaExhausted = true;
+            result = evaluateResumeLocally({
+              resumeText: extractedText,
+              jobDescription: cleanJd,
+              roleDomain,
+              candidateIndex: nextIndex,
+              fallbackReason:
+                "Scored locally after reaching today's Gemini quota.",
+            });
+            localFallbackCount += 1;
+          } else if (apiErr?.code === "RATE_LIMIT" || apiErr?.status === 429) {
+            // Respect Retry-After / retryDelay, slow queue adaptively, and retry once cleanly.
+            const waitMs = Math.min(apiErr.retryAfterMs ?? 12000, 25000);
+            adaptiveDelayMs = Math.min(5500, adaptiveDelayMs + 1000);
+            await waitWithCountdown(
+              waitMs,
+              "Cooling down for API limit",
+              i + 1,
+              total
+            );
+            if (cancelRef.current) {
+              remainingFiles.push(...snapshot.slice(i));
+              break;
+            }
+            try {
+              result = await callGeminiApi(extractedText, cleanJd, nextIndex);
+            } catch {
+              // Keep the batch moving smoothly with honest local fallback.
+              result = evaluateResumeLocally({
+                resumeText: extractedText,
+                jobDescription: cleanJd,
+                roleDomain,
+                candidateIndex: nextIndex,
+                fallbackReason:
+                  "Scored locally because the API rate limit stayed active.",
+              });
+              localFallbackCount += 1;
+            }
+          } else {
+            // Transient timeout/503/parse failure — fall back smoothly so 100-resume runs never stall.
+            result = evaluateResumeLocally({
+              resumeText: extractedText,
+              jobDescription: cleanJd,
+              roleDomain,
+              candidateIndex: nextIndex,
+              fallbackReason:
+                "Scored locally after a temporary Gemini response issue.",
+            });
+            localFallbackCount += 1;
+          }
+        }
       }
+
+      if (result) {
+        const record = toCandidateRecord(result, item.name, nextIndex);
+        nextIndex += 1;
+        setCandidates((prev) => [...prev, record]);
+        if (!switchedToCandidates) {
+          switchedToCandidates = true;
+          setActiveTab("candidates");
+        }
+      }
+
+      // Adaptive pacing between sequential Gemini calls.
+      if (!useLocalOnly && !quotaExhausted && i < total - 1 && !cancelRef.current) {
+        await sleepCancelable(adaptiveDelayMs);
+      }
+    }
+
+    if (localFallbackCount > 0) {
+      setNotice(
+        `${localFallbackCount} ${
+          localFallbackCount === 1 ? "resume was" : "resumes were"
+        } scored locally to keep the batch smooth after API limits. All results are ranked together.`
+      );
     }
 
     setQueuedFiles(remainingFiles);
     setIsEvaluating(false);
+    setIsPaused(false);
+    pausedRef.current = false;
     setProgress({ current: 0, total: 0, label: "" });
-
-    if (addedCount > 0) {
-      setActiveTab("candidates");
-    }
   };
 
   const selectedCandidate =
@@ -258,6 +466,11 @@ export function WorkspaceClient() {
       : usedDemoMode
       ? "Live key ready — clear earlier demo results to re-run"
       : null;
+
+  const progressPct =
+    progress.total > 0
+      ? Math.round((progress.current / progress.total) * 100)
+      : 0;
 
   return (
     <div className="min-h-screen bg-canvas text-ink">
@@ -344,6 +557,68 @@ export function WorkspaceClient() {
             </span>
           </div>
 
+          {/* Slim live batch progress bar visible across both tabs */}
+          {isEvaluating && (
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-hairline bg-canvas/70 px-5 py-2.5 sm:px-7">
+              <div className="flex min-w-0 flex-1 items-center gap-3">
+                <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-accent" />
+                <span className="truncate text-xs font-medium text-ink tabular-nums">
+                  {isPaused ? `Paused at ${progress.current} of ${progress.total}` : progress.label}
+                </span>
+                <div className="hidden sm:block h-1.5 flex-1 max-w-[200px] overflow-hidden rounded-full bg-subtle">
+                  <div
+                    className="h-full rounded-full bg-accent transition-[width] duration-300"
+                    style={{ width: `${progressPct}%` }}
+                  />
+                </div>
+                <span className="text-[11px] tabular-nums text-muted">
+                  {progressPct}%
+                </span>
+              </div>
+
+              <div className="flex shrink-0 items-center gap-2">
+                <button
+                  type="button"
+                  onClick={handleTogglePause}
+                  className="inline-flex items-center gap-1 rounded-lg border border-hairline bg-surface px-2.5 py-1 text-[11px] font-medium text-ink hover:bg-subtle transition-colors"
+                >
+                  {isPaused ? (
+                    <Play className="h-3 w-3" strokeWidth={2} />
+                  ) : (
+                    <Pause className="h-3 w-3" strokeWidth={2} />
+                  )}
+                  {isPaused ? "Resume" : "Pause"}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    cancelRef.current = true;
+                    pausedRef.current = false;
+                    setIsPaused(false);
+                  }}
+                  className="rounded-lg px-2 py-1 text-[11px] text-muted hover:text-coral-ink hover:bg-coral transition-colors"
+                >
+                  Stop
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Soft batch notice (e.g., duplicates skipped or local fallback info) */}
+          {notice && !isEvaluating && (
+            <div className="flex items-center justify-between gap-3 border-b border-amber-border/70 bg-amber-soft/70 px-5 py-2.5 text-xs text-amber-ink sm:px-7">
+              <span>{notice}</span>
+              <button
+                type="button"
+                onClick={() => setNotice(null)}
+                aria-label="Dismiss notice"
+                className="rounded p-0.5 hover:bg-amber-border/40"
+              >
+                <X className="h-3.5 w-3.5" strokeWidth={2} />
+              </button>
+            </div>
+          )}
+
           {/* Tab content */}
           <AnimatePresence mode="wait" initial={false}>
             {activeTab === "setup" ? (
@@ -352,7 +627,7 @@ export function WorkspaceClient() {
                 initial={{ opacity: 0, y: 4 }}
                 animate={{ opacity: 1, y: 0 }}
                 exit={{ opacity: 0, y: -4 }}
-                transition={{ duration: 0.16 }}
+                transition={{ duration: 0.14 }}
               >
                 {/* Role details block */}
                 <div className="p-5 sm:p-7 space-y-3">
@@ -397,14 +672,26 @@ export function WorkspaceClient() {
                   <ResumeDropzone
                     files={queuedFiles}
                     retryingId={retryingId}
-                    onAddFiles={(incoming) => {
+                    onAddFiles={(incoming, skippedDuplicates) => {
                       setErrors([]);
-                      setQueuedFiles((prev) => [...prev, ...incoming]);
+                      if (incoming.length > 0) {
+                        setQueuedFiles((prev) => [...prev, ...incoming]);
+                      }
+                      if (skippedDuplicates > 0) {
+                        setNotice(
+                          `Skipped ${skippedDuplicates} duplicate ${
+                            skippedDuplicates === 1 ? "file" : "files"
+                          }.`
+                        );
+                      }
                     }}
                     onRemoveFile={(id) =>
                       setQueuedFiles((prev) =>
                         prev.filter((item) => item.id !== id)
                       )
+                    }
+                    onClearPending={() =>
+                      setQueuedFiles((prev) => prev.filter((item) => item.error))
                     }
                     onRetryFile={handleRetryFile}
                     onRejectedFiles={(msg) => setErrors([msg])}
@@ -412,78 +699,68 @@ export function WorkspaceClient() {
                   />
 
                   {/* Form-level feedback */}
-                  <AnimatePresence initial={false}>
-                    {errors.length > 0 && (
-                      <motion.div
-                        initial={{ opacity: 0, y: -4 }}
-                        animate={{ opacity: 1, y: 0 }}
-                        exit={{ opacity: 0, y: -4 }}
-                        className="flex items-start gap-2.5 rounded-xl border border-coral-border bg-coral px-3.5 py-2.5 text-xs text-coral-ink"
-                      >
-                        <AlertCircle
-                          className="mt-0.5 h-3.5 w-3.5 shrink-0"
-                          strokeWidth={2}
-                        />
-                        <div className="space-y-1">
-                          {errors.map((err, idx) => (
-                            <p key={idx}>{err}</p>
-                          ))}
-                        </div>
-                      </motion.div>
-                    )}
-                  </AnimatePresence>
-
-                  {/* Progress or submit row */}
-                  <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
-                    {isEvaluating ? (
-                      <div className="flex flex-1 flex-wrap items-center gap-3">
-                        <div className="flex items-center gap-2 text-xs font-medium text-ink">
-                          <Loader2 className="h-3.5 w-3.5 animate-spin text-muted" />
-                          <span>{progress.label || "Reviewing resumes..."}</span>
-                        </div>
-                        <div className="h-1.5 flex-1 min-w-[120px] max-w-[240px] overflow-hidden rounded-full bg-subtle">
-                          <motion.div
-                            animate={{
-                              width:
-                                progress.total > 0
-                                  ? `${(progress.current / progress.total) * 100}%`
-                                  : "15%",
-                            }}
-                            transition={{ duration: 0.25 }}
-                            className="h-full rounded-full bg-accent"
-                          />
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            cancelRef.current = true;
-                          }}
-                          className="ml-auto text-xs text-muted hover:text-ink transition-colors"
-                        >
-                          Stop
-                        </button>
+                  {errors.length > 0 && (
+                    <div className="flex items-start gap-2.5 rounded-xl border border-coral-border bg-coral px-3.5 py-2.5 text-xs text-coral-ink">
+                      <AlertCircle
+                        className="mt-0.5 h-3.5 w-3.5 shrink-0"
+                        strokeWidth={2}
+                      />
+                      <div className="space-y-1">
+                        {errors.map((err, idx) => (
+                          <p key={idx}>{err}</p>
+                        ))}
                       </div>
-                    ) : (
-                      <>
-                        <p className="text-xs text-quiet-ink">
-                          Personal details and pronouns are masked before scoring.
-                        </p>
-                        <button
-                          type="button"
-                          onClick={handleReview}
-                          disabled={
-                            Boolean(retryingId) ||
-                            queuedFiles.length === 0 ||
-                            jobDescription.trim().length < 20
-                          }
-                          className="rounded-lg bg-accent px-4 py-2 text-xs font-medium tracking-wide text-surface hover:bg-accent-hover disabled:cursor-not-allowed disabled:bg-hairline disabled:text-quiet-ink transition-colors"
-                        >
-                          {queuedFiles.length > 1
-                            ? `Review ${queuedFiles.length} resumes`
-                            : "Review resumes"}
-                        </button>
-                      </>
-                    )}
+                    </div>
+                  )}
+
+                  {/* Mode selector + submit row */}
+                  <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+                    <div className="inline-flex items-center rounded-lg border border-hairline bg-canvas p-0.5 text-[11px]">
+                      <button
+                        type="button"
+                        disabled={isEvaluating}
+                        onClick={() => setReviewMode("gemini")}
+                        className={[
+                          "rounded-md px-2.5 py-1 font-medium transition-colors",
+                          reviewMode === "gemini"
+                            ? "bg-surface text-ink"
+                            : "text-muted hover:text-ink",
+                        ].join(" ")}
+                        title="Live Gemini evaluation with auto-pacing and local quota backup"
+                      >
+                        Gemini AI
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isEvaluating}
+                        onClick={() => setReviewMode("fast")}
+                        className={[
+                          "rounded-md px-2.5 py-1 font-medium transition-colors",
+                          reviewMode === "fast"
+                            ? "bg-surface text-ink"
+                            : "text-muted hover:text-ink",
+                        ].join(" ")}
+                        title="Instant local screening for 100+ resumes with zero API limits"
+                      >
+                        Fast bulk
+                      </button>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={handleReview}
+                      disabled={
+                        isEvaluating ||
+                        Boolean(retryingId) ||
+                        queuedFiles.length === 0 ||
+                        jobDescription.trim().length < 20
+                      }
+                      className="rounded-lg bg-accent px-4 py-2 text-xs font-medium tracking-wide text-surface hover:bg-accent-hover disabled:cursor-not-allowed disabled:bg-hairline disabled:text-quiet-ink transition-colors"
+                    >
+                      {queuedFiles.length > 1
+                        ? `Review ${queuedFiles.length} resumes`
+                        : "Review resumes"}
+                    </button>
                   </div>
                 </div>
               </motion.div>
@@ -493,11 +770,11 @@ export function WorkspaceClient() {
                 initial={{ opacity: 0, y: 4 }}
                 animate={{ opacity: 1, y: 0 }}
                 exit={{ opacity: 0, y: -4 }}
-                transition={{ duration: 0.16 }}
+                transition={{ duration: 0.14 }}
               >
-                {/* Keep failed files visible with inline Retry right above the ranked table */}
+                {/* Keep unreadable/failed files visible with inline Retry right above the ranked table */}
                 {failedFiles.length > 0 && (
-                  <div className="space-y-2 border-b border-hairline bg-coral/25 px-5 py-3.5 sm:px-7">
+                  <div className="max-h-44 space-y-2 overflow-y-auto border-b border-hairline bg-coral/25 px-5 py-3.5 sm:px-7">
                     {failedFiles.map((item) => {
                       const isRetrying = retryingId === item.id;
                       return (
@@ -569,7 +846,7 @@ export function WorkspaceClient() {
         <p className="text-center text-xs text-quiet-ink">
           {candidates.length > 0
             ? "Export CSV before refreshing to keep your results."
-            : "Reviewed candidates appear under Candidates ranked by match score."}
+            : "Personal details and pronouns are masked before scoring."}
         </p>
       </main>
 

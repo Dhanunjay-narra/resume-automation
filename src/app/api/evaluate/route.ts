@@ -1,4 +1,9 @@
 import { NextRequest, NextResponse } from "next/server";
+import {
+  clampScore,
+  evaluateResumeLocally,
+  formatCandidateLabel,
+} from "@/lib/localScorer";
 import { maskResumePII } from "@/lib/pii";
 import {
   countReadableChars,
@@ -32,260 +37,6 @@ interface GeminiStructuredOutput {
   summary: string;
 }
 
-const KNOWN_SKILLS = [
-  "TypeScript",
-  "JavaScript",
-  "React",
-  "Next.js",
-  "Vue",
-  "Angular",
-  "Node.js",
-  "Express",
-  "Python",
-  "Django",
-  "FastAPI",
-  "Flask",
-  "Java",
-  "Spring Boot",
-  "Go",
-  "Rust",
-  "C++",
-  "C#",
-  ".NET",
-  "SQL",
-  "PostgreSQL",
-  "MySQL",
-  "MongoDB",
-  "Redis",
-  "GraphQL",
-  "REST APIs",
-  "HTML",
-  "CSS",
-  "Tailwind CSS",
-  "Docker",
-  "Kubernetes",
-  "AWS",
-  "Azure",
-  "GCP",
-  "Vercel",
-  "CI/CD",
-  "Git",
-  "Jest",
-  "Playwright",
-  "Cypress",
-  "Terraform",
-  "Linux",
-  "Figma",
-  "Sketch",
-  "User Research",
-  "Wireframing",
-  "Design Systems",
-  "Accessibility",
-  "Tableau",
-  "Power BI",
-  "Excel",
-  "Pandas",
-  "NumPy",
-  "Spark",
-  "Airflow",
-  "Machine Learning",
-  "TensorFlow",
-  "PyTorch",
-  "Statistics",
-  "SEO",
-  "Google Analytics",
-  "Content Strategy",
-  "Paid Media",
-  "HubSpot",
-  "Salesforce",
-  "Agile",
-  "Scrum",
-  "Project Management",
-  "Budgeting",
-  "Forecasting",
-  "Financial Modeling",
-];
-
-function clampScore(value: unknown): number {
-  const num = typeof value === "number" ? value : Number(value);
-  if (!Number.isFinite(num)) return 0;
-  return Math.max(0, Math.min(1, Math.round(num * 100) / 100));
-}
-
-function cleanStringList(value: unknown, maxItems = 8): string[] {
-  if (!Array.isArray(value)) return [];
-  const unique = new Set<string>();
-  for (const item of value) {
-    if (typeof item === "string") {
-      const trimmed = item.trim();
-      if (trimmed) unique.add(trimmed);
-    }
-    if (unique.size >= maxItems) break;
-  }
-  return Array.from(unique);
-}
-
-function formatCandidateLabel(index: number): string {
-  const safe = Number.isFinite(index) && index >= 1 ? Math.floor(index) : 1;
-  return `Candidate ${String(safe).padStart(2, "0")}`;
-}
-
-function skillAppears(textLower: string, skill: string): boolean {
-  const escaped = skill.toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const pattern = /^[a-z0-9]/i.test(skill) && /[a-z0-9]$/i.test(skill)
-    ? new RegExp(`(?<![a-z0-9])${escaped}(?![a-z0-9])`, "i")
-    : new RegExp(escaped, "i");
-  return pattern.test(textLower);
-}
-
-function estimateYears(text: string): number {
-  const explicitMatch = text.match(/\b(\d{1,2})\+?\s*(?:years?|yrs?)\b/i);
-  if (explicitMatch) {
-    const parsed = Number(explicitMatch[1]);
-    if (Number.isFinite(parsed) && parsed <= 40) return parsed;
-  }
-  const rangeMatches = [...text.matchAll(/\b(20\d{2}|199\d)\s*[–—-]\s*(20\d{2}|present|current)\b/gi)];
-  if (rangeMatches.length > 0) {
-    const currentYear = new Date().getFullYear();
-    let earliest = currentYear;
-    for (const match of rangeMatches) {
-      const start = Number(match[1]);
-      if (start < earliest) earliest = start;
-    }
-    return Math.max(0, Math.min(30, currentYear - earliest));
-  }
-  return 0;
-}
-
-function evaluateInDemoMode(
-  sanitizedResume: string,
-  jobDescription: string,
-  roleDomain: string,
-  candidateLabel: string,
-  piiFlags: string[]
-): EvaluationResult {
-  const jdLower = jobDescription.toLowerCase();
-  const resumeLower = sanitizedResume.toLowerCase();
-
-  const jdSkills = KNOWN_SKILLS.filter((skill) => skillAppears(jdLower, skill));
-  const fallbackSkills =
-    jdSkills.length > 0
-      ? jdSkills
-      : ["Communication", "Problem Solving", "Collaboration", "Analysis"];
-
-  const matchedSkills = fallbackSkills.filter((skill) =>
-    skillAppears(resumeLower, skill)
-  );
-  const missingSkills = fallbackSkills.filter(
-    (skill) => !skillAppears(resumeLower, skill)
-  );
-
-  // 1. Skills score
-  const skillsRatio =
-    fallbackSkills.length > 0
-      ? matchedSkills.length / fallbackSkills.length
-      : 0.5;
-  const skillsScore = clampScore(0.2 + skillsRatio * 0.78);
-
-  // 2. Education score
-  const hasMastersOrPhd = /\b(master'?s|m\.s\.?|m\.sc\.?|mba|ph\.?d\.?|doctorate)\b/i.test(
-    sanitizedResume
-  );
-  const hasBachelors = /\b(bachelor'?s|b\.s\.?|b\.sc\.?|b\.a\.?|b\.tech|b\.e\.?|degree|university|college)\b/i.test(
-    sanitizedResume
-  );
-  const stemMatch =
-    /\b(computer science|software engineering|information systems|data science|engineering|mathematics|statistics)\b/i.test(
-      sanitizedResume
-    );
-  const roleIsTech = /engineering|data|software/i.test(roleDomain);
-
-  let educationScore = 0.48;
-  if (hasMastersOrPhd) {
-    educationScore = stemMatch || !roleIsTech ? 0.92 : 0.78;
-  } else if (hasBachelors) {
-    educationScore = stemMatch || !roleIsTech ? 0.84 : 0.64;
-  }
-  educationScore = clampScore(educationScore);
-
-  // 3. Experience score
-  const resumeYears = estimateYears(sanitizedResume);
-  const jdYears = estimateYears(jobDescription) || 3;
-  const hasQuantifiedImpact = /\b\d+%|\$\d+|\bcut\b|\breduced\b|\bincreased\b|\bimproved\b|\bbuilt\b|\bdesigned\b|\bled\b/i.test(
-    sanitizedResume
-  );
-  const yearsRatio = Math.min(1, resumeYears / Math.max(1, jdYears));
-  const experienceScore = clampScore(
-    0.25 + yearsRatio * 0.52 + (hasQuantifiedImpact ? 0.16 : 0) + (skillsRatio > 0.5 ? 0.05 : 0)
-  );
-
-  const finalScore = Math.round(
-    ((educationScore + skillsScore + experienceScore) / 3) * 100
-  );
-
-  const positiveHighlights: string[] = [];
-  if (matchedSkills.length > 0) {
-    positiveHighlights.push(
-      `Direct overlap in ${matchedSkills.slice(0, 4).join(", ")}`
-    );
-  }
-  if (resumeYears >= jdYears) {
-    positiveHighlights.push(
-      `Brings roughly ${resumeYears} years of relevant timeline experience`
-    );
-  }
-  if (hasQuantifiedImpact) {
-    positiveHighlights.push("Includes concrete project outcomes and measurable impact");
-  }
-  if (positiveHighlights.length === 0) {
-    positiveHighlights.push("Clear structure and readable background summary");
-  }
-
-  const negativeHighlights: string[] = [];
-  if (missingSkills.length > 0) {
-    negativeHighlights.push(
-      `No clear mention of ${missingSkills.slice(0, 4).join(", ")}`
-    );
-  }
-  if (resumeYears > 0 && resumeYears < jdYears) {
-    negativeHighlights.push(
-      `Appears to have ~${resumeYears} years vs. ~${jdYears}+ requested`
-    );
-  }
-  if (roleIsTech && hasBachelors && !stemMatch) {
-    negativeHighlights.push("Academic background is adjacent rather than directly in CS/Engineering");
-  }
-  if (negativeHighlights.length === 0) {
-    negativeHighlights.push("Confirm depth of hands-on ownership during an interview");
-  }
-
-  const tierText =
-    finalScore >= 75
-      ? "Strong overall alignment with the role"
-      : finalScore >= 50
-      ? "Partial alignment with several transferable strengths"
-      : "Limited overlap with the core requirements of this role";
-
-  const summary = `${tierText}. Matched ${matchedSkills.length} of ${fallbackSkills.length} detected role skills${
-    resumeYears > 0 ? ` with approximately ${resumeYears} years of experience` : ""
-  }.`;
-
-  return {
-    candidateLabel,
-    educationScore,
-    skillsScore,
-    experienceScore,
-    finalScore,
-    matchedSkills: matchedSkills.slice(0, 12),
-    missingSkills: missingSkills.slice(0, 10),
-    positiveHighlights: positiveHighlights.slice(0, 4),
-    negativeHighlights: negativeHighlights.slice(0, 4),
-    biasFlags: piiFlags,
-    summary,
-    demoMode: true,
-  };
-}
-
 interface GeminiListModelsResponse {
   models?: Array<{
     name?: string;
@@ -315,8 +66,24 @@ const EXCLUDED_MODEL_KEYWORDS = [
 ];
 
 const MODEL_CACHE_TTL_MS = 15 * 60 * 1000;
+const BACKOFF_DELAYS_MS = [2000, 4000];
+const PER_ATTEMPT_TIMEOUT_MS = 8500;
+
 let cachedFlashModels: string[] = [];
 let cachedModelsAt = 0;
+
+function cleanStringList(value: unknown, maxItems = 8): string[] {
+  if (!Array.isArray(value)) return [];
+  const unique = new Set<string>();
+  for (const item of value) {
+    if (typeof item === "string") {
+      const trimmed = item.trim();
+      if (trimmed) unique.add(trimmed);
+    }
+    if (unique.size >= maxItems) break;
+  }
+  return Array.from(unique);
+}
 
 function scoreFlashModel(modelId: string): number {
   const lower = modelId.toLowerCase();
@@ -324,11 +91,8 @@ function scoreFlashModel(modelId: string): number {
   const version = versionMatch ? parseFloat(versionMatch[1]) : 0;
   let score = version * 100;
 
-  // Prefer stable models over preview/experimental builds of the same version.
   if (!/(preview|exp)/i.test(lower)) score += 20;
-  // Slight preference for flash-lite for fast, reliable Vercel 10s responses.
   if (lower.includes("flash-lite")) score += 8;
-  // Avoid explicitly selecting deprecated 2.5-flash if newer options exist.
   if (lower === "gemini-2.5-flash") score -= 150;
 
   return score;
@@ -342,9 +106,7 @@ async function discoverFlashModels(
     apiKey
   )}`;
   const res = await fetch(listUrl, { method: "GET", signal });
-  if (!res.ok) {
-    return [];
-  }
+  if (!res.ok) return [];
 
   const data = (await res.json()) as GeminiListModelsResponse;
   const models = data.models ?? [];
@@ -368,27 +130,69 @@ async function discoverFlashModels(
   );
 }
 
-const BACKOFF_DELAYS_MS = [2000, 4000];
-const PER_ATTEMPT_TIMEOUT_MS = 8500;
-
 function redactKey(message: string, apiKey: string): string {
   if (!apiKey) return message;
   return message.split(apiKey).join("[REDACTED]");
 }
 
-function extractGeminiErrorDetail(errText: string, apiKey: string): string {
+function extractGeminiErrorInfo(
+  errText: string,
+  retryAfterHeader: string | null,
+  apiKey: string
+): { detail: string; retryAfterMs?: number; isDailyQuota: boolean } {
   const safe = redactKey(errText, apiKey).trim();
-  if (!safe) return "";
+  let detail = safe.slice(0, 220);
+  let retryAfterMs: number | undefined;
+  let isDailyQuota = false;
+
+  if (retryAfterHeader) {
+    const secs = Number(retryAfterHeader);
+    if (Number.isFinite(secs) && secs > 0) {
+      retryAfterMs = Math.min(secs * 1000, 60000);
+    }
+  }
+
   try {
     const parsed = JSON.parse(safe) as {
-      error?: { message?: string; status?: string };
+      error?: {
+        message?: string;
+        status?: string;
+        details?: Array<{
+          "@type"?: string;
+          retryDelay?: string;
+          violations?: Array<{ quotaId?: string }>;
+        }>;
+      };
     };
     const msg = parsed.error?.message?.trim() || "";
     const status = parsed.error?.status?.trim() || "";
-    return [status, msg].filter(Boolean).join(": ").slice(0, 220);
+    detail = [status, msg].filter(Boolean).join(": ").slice(0, 240);
+
+    for (const d of parsed.error?.details ?? []) {
+      if (typeof d.retryDelay === "string") {
+        const match = d.retryDelay.match(/([\d.]+)s/);
+        if (match) {
+          const ms = Math.ceil(parseFloat(match[1]) * 1000);
+          if (Number.isFinite(ms) && ms > 0) {
+            retryAfterMs = Math.min(ms, 60000);
+          }
+        }
+      }
+      if (
+        Array.isArray(d.violations) &&
+        d.violations.some((v) => /PerDay|Daily/i.test(v.quotaId ?? ""))
+      ) {
+        isDailyQuota = true;
+      }
+    }
+    if (/per day|daily quota|free_tier_requests.*day/i.test(msg)) {
+      isDailyQuota = true;
+    }
   } catch {
-    return safe.slice(0, 220);
+    // Plain text error body — already sliced into detail.
   }
+
+  return { detail, retryAfterMs, isDailyQuota };
 }
 
 function parseModelJson(rawText: string): Partial<GeminiStructuredOutput> {
@@ -398,17 +202,15 @@ function parseModelJson(rawText: string): Partial<GeminiStructuredOutput> {
     .replace(/\s*```$/i, "")
     .trim();
 
-  // First try direct parse of the fence-stripped string.
   try {
     const parsed = JSON.parse(cleaned) as unknown;
     if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
       return parsed as Partial<GeminiStructuredOutput>;
     }
   } catch {
-    // Fall through to outermost object regex extraction.
+    // Fall through to regex extraction.
   }
 
-  // Regex-extract the outermost { ... } block in case stray prose appeared.
   const match = cleaned.match(/\{[\s\S]*\}/);
   if (match) {
     const parsed = JSON.parse(match[0]) as unknown;
@@ -454,7 +256,7 @@ export async function POST(req: NextRequest) {
     body = (await req.json()) as EvaluateRequestBody;
   } catch {
     return NextResponse.json(
-      { error: "Invalid request body. Expected JSON." },
+      { error: "Invalid request body. Expected JSON.", code: "BAD_REQUEST" },
       { status: 400 }
     );
   }
@@ -468,7 +270,6 @@ export async function POST(req: NextRequest) {
   const candidateIndex =
     typeof body.candidateIndex === "number" ? body.candidateIndex : 1;
 
-  // Sanitize and cleanly cap both inputs to prevent control-char/token-overflow 400 errors.
   const cleanResume = truncateText(sanitizeText(rawResume), MAX_RESUME_CHARS);
   const cleanJd = truncateText(sanitizeText(rawJd), MAX_JD_CHARS);
 
@@ -477,6 +278,7 @@ export async function POST(req: NextRequest) {
       {
         error:
           "This resume has very little readable text. Please upload a text-based PDF, DOCX, or TXT file.",
+        code: "TOO_SHORT",
       },
       { status: 400 }
     );
@@ -484,28 +286,29 @@ export async function POST(req: NextRequest) {
 
   if (countReadableChars(cleanJd) < 20) {
     return NextResponse.json(
-      { error: "Please provide a slightly longer job description." },
+      {
+        error: "Please enter slightly more role details.",
+        code: "TOO_SHORT",
+      },
       { status: 400 }
     );
   }
 
-  const candidateLabel = formatCandidateLabel(candidateIndex);
-
-  // Strip obvious PII for blind screening before any scoring happens.
-  const { sanitizedText, flags: piiFlags } = maskResumePII(cleanResume);
-
   const apiKey = getGeminiApiKey();
   if (!apiKey) {
-    const demoResult = evaluateInDemoMode(
-      sanitizedText,
-      cleanJd,
-      roleDomain,
-      candidateLabel,
-      piiFlags
+    return NextResponse.json(
+      evaluateResumeLocally({
+        resumeText: cleanResume,
+        jobDescription: cleanJd,
+        roleDomain,
+        candidateIndex,
+        demoMode: true,
+      })
     );
-    return NextResponse.json(demoResult);
   }
 
+  const candidateLabel = formatCandidateLabel(candidateIndex);
+  const { sanitizedText, flags: piiFlags } = maskResumePII(cleanResume);
   const envModel = process.env.GEMINI_MODEL?.trim().replace(/^models\//, "");
 
   const systemPrompt = `You are a fair, objective blind-screening panel of 3 specialized reviewers evaluating one anonymized resume against a job description.
@@ -567,25 +370,11 @@ ${sanitizedText}
 
   const buildRequestBody = (includeSchema: boolean) =>
     JSON.stringify({
-      systemInstruction: {
-        parts: [{ text: systemPrompt }],
-      },
-      contents: [
-        {
-          role: "user",
-          parts: [{ text: userPrompt }],
-        },
-      ],
+      systemInstruction: { parts: [{ text: systemPrompt }] },
+      contents: [{ role: "user", parts: [{ text: userPrompt }] }],
       generationConfig: includeSchema
-        ? {
-            responseMimeType: "application/json",
-            temperature: 0.2,
-            responseSchema,
-          }
-        : {
-            responseMimeType: "application/json",
-            temperature: 0.2,
-          },
+        ? { responseMimeType: "application/json", temperature: 0.2, responseSchema }
+        : { responseMimeType: "application/json", temperature: 0.2 },
     });
 
   const bodyWithSchema = buildRequestBody(true);
@@ -612,6 +401,8 @@ ${sanitizedText}
     let queue: string[] = [...initialQueue];
     let lastStatus = 502;
     let lastDetail = "";
+    let lastRetryAfterMs: number | undefined;
+    let lastIsDailyQuota = false;
     let lastFailureKind: "rate_limit" | "timeout" | "parse" | "model" | "api" =
       "api";
     let winningModel = "";
@@ -669,9 +460,7 @@ ${sanitizedText}
         try {
           const payload = (await response.json()) as {
             candidates?: Array<{
-              content?: {
-                parts?: Array<{ text?: string }>;
-              };
+              content?: { parts?: Array<{ text?: string }> };
               finishReason?: string;
             }>;
           };
@@ -705,7 +494,15 @@ ${sanitizedText}
 
       lastStatus = response.status;
       const errText = await response.text().catch(() => "");
-      lastDetail = extractGeminiErrorDetail(errText, apiKey);
+      const info = extractGeminiErrorInfo(
+        errText,
+        response.headers.get("retry-after"),
+        apiKey
+      );
+      lastDetail = info.detail;
+      lastRetryAfterMs = info.retryAfterMs;
+      lastIsDailyQuota = info.isDailyQuota;
+
       console.error(
         `Gemini API error (${candidateModel}): HTTP ${response.status}`,
         lastDetail
@@ -722,12 +519,12 @@ ${sanitizedText}
           {
             error:
               "Your GEMINI_API_KEY was rejected. Please verify it in your environment settings.",
+            code: "INVALID_KEY",
           },
           { status: 502 }
         );
       }
 
-      // If a model rejects responseSchema, retry cleanly with strict JSON mode only.
       if (
         response.status === 400 &&
         useSchema &&
@@ -745,7 +542,6 @@ ${sanitizedText}
         /no longer available|not found|not supported for generateContent/i.test(
           lastDetail
         );
-
       const isOverloaded503 = response.status === 503;
 
       if (isModelNotFound || isOverloaded503) {
@@ -774,8 +570,11 @@ ${sanitizedText}
           }
         }
 
-        // For 503 overload, wait with exponential backoff before trying fallback model.
-        if (isOverloaded503 && retriesUsed < BACKOFF_DELAYS_MS.length && queue.length > 0) {
+        if (
+          isOverloaded503 &&
+          retriesUsed < BACKOFF_DELAYS_MS.length &&
+          queue.length > 0
+        ) {
           const delayMs = BACKOFF_DELAYS_MS[retriesUsed];
           retriesUsed += 1;
           await sleep(delayMs);
@@ -783,11 +582,25 @@ ${sanitizedText}
         continue;
       }
 
-      const isRateOrTransient =
-        response.status === 429 || response.status === 500;
+      if (response.status === 429) {
+        lastFailureKind = "rate_limit";
+        // Do not burn lambda time waiting on a hard daily quota — let the client handle fallback cleanly.
+        if (lastIsDailyQuota) {
+          break;
+        }
+        // Only retry in-lambda if wait time is short; otherwise bubble retryAfterMs to the smart queue.
+        const serverWait = lastRetryAfterMs ?? BACKOFF_DELAYS_MS[retriesUsed] ?? 2000;
+        if (retriesUsed < BACKOFF_DELAYS_MS.length && serverWait <= 5000) {
+          retriesUsed += 1;
+          await sleep(Math.max(BACKOFF_DELAYS_MS[retriesUsed - 1], serverWait));
+          queue.unshift(candidateModel);
+          continue;
+        }
+        break;
+      }
 
-      if (isRateOrTransient) {
-        lastFailureKind = response.status === 429 ? "rate_limit" : "api";
+      if (response.status === 500) {
+        lastFailureKind = "api";
         if (retriesUsed < BACKOFF_DELAYS_MS.length) {
           const delayMs = BACKOFF_DELAYS_MS[retriesUsed];
           retriesUsed += 1;
@@ -803,32 +616,42 @@ ${sanitizedText}
     }
 
     if (!parsed) {
-      let friendlyError =
-        "Review could not be completed right now. Click Retry to try this resume again.";
       if (lastFailureKind === "rate_limit" || lastStatus === 429) {
-        friendlyError =
-          "Rate limit reached on the Gemini API. Wait a few seconds, then click Retry.";
-      } else if (lastFailureKind === "timeout" || lastStatus === 504) {
-        friendlyError =
-          "This resume took too long to review. Click Retry to try again.";
+        return NextResponse.json(
+          {
+            error: lastIsDailyQuota
+              ? "Daily Gemini API quota reached for today."
+              : "Rate limit reached on the Gemini API.",
+            code: lastIsDailyQuota ? "QUOTA_EXCEEDED" : "RATE_LIMIT",
+            retryAfterMs: lastIsDailyQuota ? undefined : lastRetryAfterMs ?? 10000,
+          },
+          { status: 429 }
+        );
+      }
+
+      let friendlyError = "Review could not be completed right now.";
+      let code = "TRANSIENT";
+      if (lastFailureKind === "timeout" || lastStatus === 504) {
+        friendlyError = "This resume took too long to review.";
+        code = "TIMEOUT";
       } else if (lastFailureKind === "parse") {
-        friendlyError =
-          "Received an unreadable response for this resume. Click Retry to try again.";
+        friendlyError = "Received an unreadable response for this resume.";
+        code = "PARSE_ERROR";
       } else if (lastFailureKind === "model" || lastStatus === 404) {
         friendlyError =
           "No compatible Gemini Flash model is available for this API key.";
+        code = "MODEL_UNAVAILABLE";
       } else if (lastStatus === 503) {
-        friendlyError =
-          "Gemini is temporarily busy. Wait a moment, then click Retry.";
+        friendlyError = "Gemini is temporarily busy.";
+        code = "OVERLOADED";
       }
 
       return NextResponse.json(
-        { error: friendlyError },
+        { error: friendlyError, code },
         { status: lastStatus === 504 ? 504 : 502 }
       );
     }
 
-    // Keep the working model at the front of the warm-lambda cache.
     if (winningModel) {
       cachedFlashModels = [
         winningModel,
@@ -864,6 +687,7 @@ ${sanitizedText}
           ? parsed.summary.trim()
           : "Evaluation complete across education, skills, and experience.",
       demoMode: false,
+      scoredBy: "gemini",
     };
 
     return NextResponse.json(result);
@@ -876,8 +700,9 @@ ${sanitizedText}
     return NextResponse.json(
       {
         error: isAbort
-          ? "This review took too long and timed out. Click Retry to try again."
-          : "Something went wrong while reviewing this resume. Click Retry to try again.",
+          ? "This review took too long and timed out."
+          : "Something went wrong while reviewing this resume.",
+        code: isAbort ? "TIMEOUT" : "TRANSIENT",
       },
       { status: isAbort ? 504 : 500 }
     );
