@@ -11,6 +11,7 @@ import {
   X,
   XCircle,
 } from "lucide-react";
+import { DonutChart } from "@/components/DonutChart";
 import { exportCandidatesToCsv } from "@/lib/csv";
 import {
   getMatchTier,
@@ -75,11 +76,32 @@ export function CandidateList({
   const counts = useMemo(() => {
     let shortlisted = 0;
     let rejected = 0;
+    let strong = 0;
+    let moderate = 0;
+    let low = 0;
+    let scoreSum = 0;
     for (const c of candidates) {
+      scoreSum += c.finalScore;
       if (c.status === "shortlisted") shortlisted++;
       if (c.status === "rejected") rejected++;
+      const tier = getMatchTier(c.finalScore);
+      if (tier.tone === "strong") strong++;
+      else if (tier.tone === "moderate") moderate++;
+      else low++;
     }
-    return { all: candidates.length, shortlisted, rejected };
+    const avgScore =
+      candidates.length > 0 ? Math.round(scoreSum / candidates.length) : 0;
+    const unreviewed = Math.max(0, candidates.length - shortlisted - rejected);
+    return {
+      all: candidates.length,
+      shortlisted,
+      rejected,
+      unreviewed,
+      strong,
+      moderate,
+      low,
+      avgScore,
+    };
   }, [candidates]);
 
   const ranked = useMemo(() => {
@@ -178,6 +200,115 @@ export function CandidateList({
           <Download className="h-3.5 w-3.5" strokeWidth={1.85} />
           Export CSV
         </button>
+      </div>
+
+      {/* Compact pastel donut overview strip */}
+      <div className="grid grid-cols-1 gap-3 border-t border-hairline bg-canvas/35 px-5 py-4 sm:grid-cols-2 sm:px-7">
+        {/* Match distribution */}
+        <div className="flex items-center gap-4 rounded-xl border border-hairline/80 bg-surface px-4 py-3">
+          <DonutChart
+            size={76}
+            strokeWidth={9}
+            centerValue={`${counts.avgScore}%`}
+            centerLabel="avg"
+            segments={[
+              { label: "Strong match", value: counts.strong, color: "#497A5A" },
+              { label: "Worth a look", value: counts.moderate, color: "#B88B4A" },
+              { label: "Missing needs", value: counts.low, color: "#AD5C50" },
+            ]}
+          />
+          <div className="min-w-0 flex-1 space-y-1.5">
+            <p className="text-[11px] font-semibold uppercase tracking-wider text-quiet-ink">
+              Match Mix
+            </p>
+            <ul className="space-y-1 text-xs">
+              <li className="flex items-center justify-between gap-2">
+                <span className="flex items-center gap-1.5 text-muted">
+                  <span className="h-2 w-2 rounded-full bg-[#497A5A]" />
+                  Strong match
+                </span>
+                <span className="font-medium tabular-nums text-ink">
+                  {counts.strong}
+                </span>
+              </li>
+              <li className="flex items-center justify-between gap-2">
+                <span className="flex items-center gap-1.5 text-muted">
+                  <span className="h-2 w-2 rounded-full bg-[#B88B4A]" />
+                  Worth a look
+                </span>
+                <span className="font-medium tabular-nums text-ink">
+                  {counts.moderate}
+                </span>
+              </li>
+              <li className="flex items-center justify-between gap-2">
+                <span className="flex items-center gap-1.5 text-muted">
+                  <span className="h-2 w-2 rounded-full bg-[#AD5C50]" />
+                  Missing needs
+                </span>
+                <span className="font-medium tabular-nums text-ink">
+                  {counts.low}
+                </span>
+              </li>
+            </ul>
+          </div>
+        </div>
+
+        {/* Review decisions */}
+        <div className="flex items-center gap-4 rounded-xl border border-hairline/80 bg-surface px-4 py-3">
+          <DonutChart
+            size={76}
+            strokeWidth={9}
+            centerValue={`${counts.shortlisted + counts.rejected}/${counts.all}`}
+            centerLabel="decided"
+            segments={[
+              {
+                label: "Shortlisted",
+                value: counts.shortlisted,
+                color: "#497A5A",
+              },
+              { label: "Rejected", value: counts.rejected, color: "#AD5C50" },
+              {
+                label: "Pending",
+                value: counts.unreviewed,
+                color: "#D8C7B4",
+              },
+            ]}
+          />
+          <div className="min-w-0 flex-1 space-y-1.5">
+            <p className="text-[11px] font-semibold uppercase tracking-wider text-quiet-ink">
+              Decisions
+            </p>
+            <ul className="space-y-1 text-xs">
+              <li className="flex items-center justify-between gap-2">
+                <span className="flex items-center gap-1.5 text-muted">
+                  <span className="h-2 w-2 rounded-full bg-[#497A5A]" />
+                  Shortlisted
+                </span>
+                <span className="font-medium tabular-nums text-ink">
+                  {counts.shortlisted}
+                </span>
+              </li>
+              <li className="flex items-center justify-between gap-2">
+                <span className="flex items-center gap-1.5 text-muted">
+                  <span className="h-2 w-2 rounded-full bg-[#AD5C50]" />
+                  Rejected
+                </span>
+                <span className="font-medium tabular-nums text-ink">
+                  {counts.rejected}
+                </span>
+              </li>
+              <li className="flex items-center justify-between gap-2">
+                <span className="flex items-center gap-1.5 text-muted">
+                  <span className="h-2 w-2 rounded-full bg-[#D8C7B4]" />
+                  Pending
+                </span>
+                <span className="font-medium tabular-nums text-ink">
+                  {counts.unreviewed}
+                </span>
+              </li>
+            </ul>
+          </div>
+        </div>
       </div>
 
       {/* Count-above-label status tabs */}

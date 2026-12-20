@@ -3,6 +3,7 @@
 import React, { useEffect } from "react";
 import { Check, FileText, RotateCcw, ShieldCheck, X } from "lucide-react";
 import { AnimatePresence, motion } from "framer-motion";
+import { DonutChart } from "@/components/DonutChart";
 import { getMatchTier, type CandidateRecord, type CandidateStatus } from "@/lib/types";
 
 interface CandidateDrawerProps {
@@ -130,11 +131,38 @@ export function CandidateDrawer({
                 </p>
               </div>
 
-              {/* Dimension scores */}
-              <div className="space-y-4 rounded-xl border border-hairline bg-canvas/60 p-4">
-                <ScoreBar label="Education" score={candidate.educationScore} />
-                <ScoreBar label="Skills" score={candidate.skillsScore} />
-                <ScoreBar label="Experience" score={candidate.experienceScore} />
+              {/* Dimension scores + Skill match pie */}
+              <div className="grid gap-4 sm:grid-cols-[1fr_auto] items-center rounded-xl border border-hairline bg-canvas/60 p-4">
+                <div className="space-y-4">
+                  <ScoreBar label="Education" score={candidate.educationScore} />
+                  <ScoreBar label="Skills" score={candidate.skillsScore} />
+                  <ScoreBar label="Experience" score={candidate.experienceScore} />
+                </div>
+
+                {(() => {
+                  const matched = candidate.matchedSkills.length;
+                  const missing = candidate.missingSkills.length;
+                  const total = matched + missing;
+                  const pct =
+                    total > 0 ? Math.round((matched / total) * 100) : candidate.finalScore;
+                  return (
+                    <div className="flex sm:flex-col items-center justify-center gap-2 border-t sm:border-t-0 sm:border-l border-hairline pt-4 sm:pt-0 sm:pl-4">
+                      <DonutChart
+                        size={82}
+                        strokeWidth={9}
+                        centerValue={`${pct}%`}
+                        centerLabel="skills"
+                        segments={[
+                          { label: "Matched", value: matched, color: "#497A5A" },
+                          { label: "Missing", value: missing, color: "#AD5C50" },
+                        ]}
+                      />
+                      <span className="text-[11px] text-muted tabular-nums">
+                        {matched} matched · {missing} missing
+                      </span>
+                    </div>
+                  );
+                })()}
               </div>
 
               {/* Matched skills */}
